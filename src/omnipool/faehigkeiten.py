@@ -111,7 +111,10 @@ def lauf(c, http=http, limit=None, now=None):
         base, toks = _base(p), core.tokens_of(p)
         if not base or not toks:
             continue
-        ok, _ = probe(base, toks[0], m, f, http)
+        for tok in toks[:4]:                            # a dead or rate-limited key must not condemn the model: try the next one
+            ok, det = probe(base, tok, m, f, http)
+            if ok or det not in ("http 401", "http 403", "http 429", "http 0"):
+                break
         c.execute("UPDATE modell SET status=?, probed=?, n_try=n_try+1 WHERE provider=? AND model=?", ("ok" if ok else "fehler", now, p, m))
         out["geprobt"] += 1
         out["ok" if ok else "fehler"] += 1
