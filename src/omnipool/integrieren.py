@@ -14,9 +14,32 @@ def clean_name(n):
     return NAME.sub("", str(n or "").lower())[:24]
 
 
+def media(base):
+    """tools beyond chat that a registered provider serves (today: Grok2API via the /x/ pass-through); None while no provider with models is connected"""
+    from . import anbieter as AN
+    p = AN.liste().get("grok2api")
+    ids = (p or {}).get("modelle") or []
+    if not ids:
+        return None
+    x = base + "/x/grok2api/"
+    return {"provider": "grok2api", "models": ids[:60], "auth": "your application key (Authorization: Bearer ...)",
+            "image_generate": {"method": "POST", "url": x + "images/generations", "body": {"model": "<image model id>", "prompt": "..."}},
+            "image_edit": {"method": "POST", "url": x + "images/edits"},
+            "video_create": {"method": "POST", "url": x + "videos", "note": "asynchronous job; poll the job URL it returns"},
+            "note": "Runs on the user's own Grok accounts through a local gateway; no cost beyond that account's quota. Never send secrets."}
+
+
 def manifest(base, version):
+    m = _manifest(base, version)
+    md = media(base)
+    if md:
+        m["media"] = md
+    return m
+
+
+def _manifest(base, version):
     return {"name": "API-OMNI-BRAIN", "version": version, "local_only": True, "cost": "free models only",
-            "openai": {"base_url": base + "/v1", "models": ["omnipool-auto"] + ["omnipool-" + k for k in core.KLASSEN]},
+            "openai": {"base_url": base + "/v1", "models": ["omnipool-auto"] + ["omnipool-" + k for k in core.KLASSEN] + ["omnipool-switchyard"]},
             "anthropic": {"base_url": base, "note": "set ANTHROPIC_BASE_URL; model omnipool-auto"},
             "register": {"method": "POST", "url": base + "/v1/register", "body": {"name": "your_harness_name", "scope": ["what you may hand over"]}, "then": "user approves once in the UI"},
             "offer": base + "/v1/offer", "guide": base + "/integrate",

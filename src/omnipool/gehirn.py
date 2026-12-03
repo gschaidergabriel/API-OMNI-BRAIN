@@ -4,18 +4,19 @@ judge model), not one learned mind. The organs interlock through the one store (
   Katalog     core.entdecke            which models each provider serves now (new / vanished)
   Sonden      core.sonde_modell        machine-checked tests per class (code json de reason long tool)
   Richter     core.judge_de            the strong NVIDIA model scores what a script cannot check
-  Klassifikator  klassifiziere         what kind of request is this (rules now; a trained needle can replace it, same signature)
+  Klassifikator  klassifiziere         what kind of request is this (rules)
   Wahl        kandidaten               Thompson sampling over probe + live evidence, minus latency, plus the provider preference
   Immunsystem breaker / key cooldown   a failing model or limited key rests, then returns
   Reflexion   lerne + drift            every real request feeds the class stats (half weight); a top model that starts failing is re-probed at once
   Planer      core.lauf + busy         unseen models first, then the oldest; not while the machine is busy"""
 import json
+import os
 import random
 import re
 import threading
 import time
 
-from . import core
+from . import core, entitaet
 
 _L = threading.Lock()
 BREAKER = {}          # (provider, model) -> {"n": consecutive fails, "bis": ts, "grund": str}
@@ -43,17 +44,8 @@ def _text(c):
 
 
 def klassifiziere(body, standard="auto"):
-    """-> (class, reason). Explicit choices, tools and very long contexts are decided by the rules; for the content-based classes the trained router needle decides (schatten.py, setting needle_router),
-    the rules stay as fallback (no numpy / no weights / error / machine under load) and as the only decider in shadow/off mode."""
-    k, why = _regel(body, standard)
-    if why in ("Code signals", "JSON signals", "German text", "Default"):
-        from . import schatten
-        text = next((_text(m.get("content")) for m in reversed(body.get("messages") or []) if m.get("role") == "user"), "")
-        n = schatten.entscheide(text, k)
-        if n:
-            return n, "Trained router"
-        schatten.beobachte(text, k)
-    return k, why
+    """-> (class, reason). Rules only (the trained router needle was removed 2026-11-30, see ~/archive/omnipool-analyst-needles-20261130)."""
+    return _regel(body, standard)
 
 
 def _regel(body, standard="auto"):
@@ -81,14 +73,47 @@ def _regel(body, standard="auto"):
 
 
 def frei(p, m):
-    b = BREAKER.get((p, m))
-    if b and b["bis"] <= time.time():
-        BREAKER.pop((p, m), None)
-    return not BREAKER.get((p, m))
+    with _L:
+        b = BREAKER.get((p, m))
+        if b and b["bis"] <= time.time():
+            b["bis"] = 0                                    # expired: free again, but "n" is kept until a success (gut) so repeat offenders escalate
+            return True
+        return not b or b["bis"] <= time.time()
+
+
+def _bremse_datei():
+    return os.path.join(core.DATA, "bremse.json")
+
+
+def _bremse_sichern():
+    """the breaker survives a restart (the service restarts every few hours; a 404/410 or a dead model must not be retried from scratch each time)"""
+    try:
+        now = time.time()
+        with _L:
+            snap = {"%s\t%s" % k: v for k, v in BREAKER.items() if v["bis"] > now}
+        tmp = _bremse_datei() + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(snap, f)
+        os.replace(tmp, _bremse_datei())
+    except (OSError, ValueError):
+        pass
+
+
+def _bremse_laden():
+    try:
+        now = time.time()
+        with open(_bremse_datei()) as f:
+            saved = json.load(f)
+        for k, v in saved.items():
+            p, m = k.split("\t", 1)
+            if v.get("bis", 0) > now:
+                BREAKER[(p, m)] = {"n": int(v.get("n", 1)), "bis": float(v["bis"]), "grund": str(v.get("grund", ""))}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
 
 
 def bremse(p, m, status):
-    """Immunsystem: 404/410 rest for 6 h, 429 for 90 s, other failures 30 s doubling up to 10 min"""
+    """Immunsystem: 404/410 rest for 6 h, 429 for 90 s, other failures 30 s doubling up to 10 min (1 h after 8 failures in a row without a success)"""
     with _L:
         b = BREAKER.setdefault((p, m), {"n": 0, "bis": 0, "grund": ""})
         b["n"] += 1
@@ -97,12 +122,15 @@ def bremse(p, m, status):
         elif status == 429:
             b["bis"], b["grund"] = time.time() + 90, "Limit"
         else:
-            b["bis"], b["grund"] = time.time() + min(600, 30 * 2 ** (b["n"] - 1)), 'Error %s' % status
+            b["bis"], b["grund"] = time.time() + min(3600 if b["n"] >= 8 else 600, 30 * 2 ** (b["n"] - 1)), 'Error %s' % status
+    _bremse_sichern()
 
 
 def gut(p, m):
     with _L:
-        BREAKER.pop((p, m), None)
+        had = BREAKER.pop((p, m), None)
+    if had:
+        _bremse_sichern()
 
 
 def key_waehlen(p, m=None):
@@ -129,21 +157,26 @@ def key_ruhe(tok, sek=90):
     KEYCOOL[core.token_hash(tok)] = time.time() + sek
 
 
-def kandidaten(c, klasse, n=6):
-    """Wahl: ranked (provider, model) pairs that are free, have a usable key, with fallbacks when a class has no evidence yet"""
+def pool(c, klasse, n=6):
+    """Wahl: ranked [(score, provider, model, mean seconds, tries)] that are free and have a usable key, with fallbacks when a class has no evidence yet"""
     vorrang = core.settings().get("vorrang", {"nvidia": 0.1})
     kette = {"tool": ["tool", "code", "reason"], "code": ["code", "reason"], "json": ["json", "code"], "de": ["de", "reason"], "long": ["long", "reason"]}.get(klasse, [klasse, "reason"])
     out, seen = [], set()
     for k in kette:
-        for p, m, pr, _nn, _lat in core.rangfolge(c, k, None, 40):
+        for p, m, pr, nn, lat in core.rangfolge(c, k, None, 40):
             if (p, m) in seen or not frei(p, m) or not core.tokens_of(p):
                 continue
             seen.add((p, m))
-            out.append((pr + vorrang.get(p, 0.0) + (0.0 if k == klasse else -0.15), p, m))
+            out.append((pr + vorrang.get(p, 0.0) + (0.0 if k == klasse else -0.15), p, m, lat, nn))
         if len(out) >= n:
             break
     out.sort(reverse=True)
-    return [(p, m) for _s, p, m in out[:n]]
+    return out[:n]
+
+
+def kandidaten(c, klasse, n=6):
+    """Wahl: ranked (provider, model) pairs that are free, have a usable key, with fallbacks when a class has no evidence yet"""
+    return [(p, m) for _s, p, m, _l, _n in pool(c, klasse, n)]
 
 
 def lerne(c, app, klasse, p, m, ok, lat, tin=0, tout=0, status=200):
@@ -153,6 +186,7 @@ def lerne(c, app, klasse, p, m, ok, lat, tin=0, tout=0, status=200):
     c.execute("INSERT INTO klasse(provider, model, klasse, ok_n, n, lat_sum, last_ts) VALUES(?,?,?,?,0.5,?,?) ON CONFLICT(provider, model, klasse) DO UPDATE SET "
               "ok_n=ok_n+?, n=n+0.5, lat_sum=lat_sum+?, last_ts=?", (p, m, k, 0.5 * int(ok), lat * 0.5, time.time(), 0.5 * int(ok), lat * 0.5, time.time()))
     c.commit()
+    entitaet.beobachte(c, p, m, klasse, ok, lat, status)   # smallH: the outcome counts for the entity that served this call
 
 
 def drift(c):
@@ -186,16 +220,80 @@ def bericht(c):
              "ts": one("SELECT MAX(ts) FROM sonde")},
             {"name": 'Judge', "info": '%s evaluates German (%d judgments)' % (core.JUDGE[1].split("/")[-1], one("SELECT COUNT(*) FROM sonde WHERE judge IS NOT NULL")),
              "ts": one("SELECT MAX(ts) FROM sonde WHERE judge IS NOT NULL")},
-            {"name": 'Classifier', "info": 'Rules (Needle 1 planned, waiting for approval)', "ts": None},
+            {"name": 'Classifier', "info": 'Rules', "ts": None},
             {"name": 'Choice', "info": 'Thompson over probes + live operation, priority %s' % json.dumps(core.settings().get("vorrang", {"nvidia": 0.1})),
              "ts": one("SELECT MAX(ts) FROM anfrage")},
             {"name": "Immune system", "info": '%d models idle, %d keys idle' % (sum(1 for b in BREAKER.values() if b["bis"] > now), sum(1 for t in KEYCOOL.values() if t > now)), "ts": None},
             {"name": "Reflexion", "info": '%d real requests learned, %d drift findings' % (one("SELECT COUNT(*) FROM anfrage"), one("SELECT COUNT(*) FROM ereignis WHERE art='drift'")),
              "ts": one("SELECT MAX(ts) FROM ereignis WHERE art='drift'")},
-            {"name": 'Needle 2 (choice) + 0.8B', "info": 'planned: training requires approval with an amount', "ts": None},
         ],
         "anwendungen": [{"app": a, "n": n, "ok": int(o or 0), "tin": int(i or 0), "tout": int(u or 0), "lat": round(lt or 0, 1)} for a, n, o, i, u, lt in anf],
         "anbieter": [{"provider": p, "n": n, "ok": int(o or 0), "tokens": int(t or 0)} for p, n, o, t in prov],
         "ruhende": [{"modell": "%s/%s" % k, "grund": b["grund"], "noch_s": int(b["bis"] - now)} for k, b in BREAKER.items() if b["bis"] > now],
         "ereignisse": [{"ts": t, "art": a, "text": x} for t, a, x in c.execute("SELECT ts, art, text FROM ereignis ORDER BY ts DESC LIMIT 40")],
     }
+
+
+_WCACHE = {}          # (class, allowed) -> (ts, result): last good ranking, served when the live computation fails (rescan, DB busy)
+
+
+def waehle_fuer(c, klasse, erlaubt=None, explore=False, mit_fehlern=False):
+    """FranKenstein link (Vorstufe / Machine God thinker): OMNI ranks the caller's allowed (provider, model) pairs for one class.
+    Default = a STABLE best-first order (p desc, latency asc, model, provider): the same call returns the same first model until the data change.
+    explore=True returns OMNI's exploratory Thompson order instead (different on every call). Models resting in the breaker are listed in "ruhend";
+    models whose last probe failed are listed in "fehler" (with mit_fehlern=True they stay in "rang", last, like before); providers without a chat
+    endpoint (test stub 't') are never ranked. Allowed models without any evidence here are named in "ohne_beleg".
+    If the live computation fails (DB busy while a scan runs, fd shortage ...) the last good result for the same request is served with "cached": true.
+    -> {"klasse", "rang": [{provider, model, p, n, lat, status}], "ruhend", "fehler", "ohne_beleg", "explore", "cached"}"""
+    k = klasse if klasse in core.KLASSEN else "reason"
+    ok_set = {(str(x[0]), str(x[1])) for x in (erlaubt or []) if isinstance(x, (list, tuple)) and len(x) == 2}
+    key = (k, tuple(sorted(ok_set)), bool(explore), bool(mit_fehlern))
+    try:
+        out = _waehle(c, k, ok_set, bool(explore), bool(mit_fehlern))
+    except Exception:  # noqa: BLE001
+        with _L:
+            hit = _WCACHE.get(key)
+        if not hit:
+            raise
+        return {**hit[1], "cached": True, "cached_age_s": int(time.time() - hit[0])}
+    with _L:
+        _WCACHE[key] = (time.time(), out)
+        if len(_WCACHE) > 64:
+            _WCACHE.pop(min(_WCACHE, key=lambda x: _WCACHE[x][0]), None)
+    return {**out, "cached": False}
+
+
+def _waehle(c, k, ok_set, explore, mit_fehlern):
+    st = {(r[0], r[1]): r[2] for r in c.execute("SELECT provider, model, status FROM modell")}
+    rang = [r for r in core.rangfolge(c, k, None, 500, explore=explore) if not ok_set or (r[0], r[1]) in ok_set]
+    ruhend = [{"provider": r[0], "model": r[1]} for r in rang if not frei(r[0], r[1])]
+    rang = [r for r in rang if frei(r[0], r[1])]
+    bad = [r for r in rang if st.get((r[0], r[1])) == "fehler"]
+    if mit_fehlern:
+        rang.sort(key=lambda r: st.get((r[0], r[1])) == "fehler")      # stable: failed-probe models last
+    else:
+        rang = [r for r in rang if st.get((r[0], r[1])) != "fehler"]
+    seen = {(r[0], r[1]) for r in rang + bad} | {(x["provider"], x["model"]) for x in ruhend}
+    row = lambda r: {"provider": r[0], "model": r[1], "p": r[2], "n": r[3], "lat": r[4], "status": st.get((r[0], r[1]))}  # noqa: E731
+    return {"klasse": k, "rang": [row(r) for r in rang], "ruhend": ruhend, "fehler": [] if mit_fehlern else [row(r) for r in bad],
+            "ohne_beleg": [list(x) for x in sorted(ok_set - seen)], "explore": explore}
+
+
+def lerne_extern(c, d):
+    """FranKenstein link: a real outcome from an outside caller (Vorstufe call, Machine God task) enters the class stats like proxy
+    traffic (half weight, via lerne). Only known models, known classes, app names [a-z0-9_-]. -> (ok, error)"""
+    k = d.get("klasse")
+    p, m = str(d.get("provider") or ""), str(d.get("model") or "")
+    app = re.sub(r"[^a-z0-9_-]", "", str(d.get("app") or "").lower())[:40]
+    if k not in core.KLASSEN or not app or not c.execute("SELECT 1 FROM modell WHERE provider=? AND model=?", (p, m)).fetchone():
+        return False, "klasse, app and a known provider/model required"
+    try:
+        lat = max(0.0, min(3600.0, float(d.get("lat_s") or 0)))
+    except (TypeError, ValueError):
+        lat = 0.0
+    ok = d.get("ok") is True
+    lerne(c, "ext-" + app, k, p, m, ok, lat, 0, 0, 200 if ok else 599)
+    return True, ""
+
+
+_bremse_laden()
