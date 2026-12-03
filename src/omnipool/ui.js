@@ -1,7 +1,8 @@
 const $=(s,r=document)=>r.querySelector(s);let TXT={};fetch('/texte.json').then(r=>r.json()).then(j=>{TXT=j;render&&S&&render()}).catch(()=>{});
 function h(t,a,...k){const e=document.createElement(t);for(const[x,v]of Object.entries(a||{})){if(x==="on")for(const[ev,f]of Object.entries(v))e.addEventListener(ev,f);else if(x==="class")e.className=v;else if(v!==false&&v!=null)e.setAttribute(x,v===true?"":v)}
 for(const c of k.flat())e.append(c&&c.nodeType?c:document.createTextNode(c==null?"":String(c)));return e}
-async function api(p,b){const r=await fetch("/api/"+p,{method:b===undefined?"GET":"POST",headers:{"X-Omnipool":"1","Content-Type":"application/json"},body:b===undefined?undefined:JSON.stringify(b)});return r.json()}
+const KEYSTATE={tok:"",prov:"auto",base:"",lab:"",ok:false};
+async function api(p,b){const r=await fetch("/api/"+p,{method:b===undefined?"GET":"POST",headers:{"X-Omnipool":"1","Content-Type":"application/json"},body:b===undefined?undefined:JSON.stringify(b)});if(!r.ok){let msg="HTTP "+r.status;try{const j=await r.json();if(j?.fehler)msg=j.fehler;else if(typeof j?.error==="string")msg=j.error}catch(e){}showToast("Request failed: "+msg);return{error:msg}}try{return await r.json()}catch(e){showToast("Request failed: invalid JSON");return{error:"invalid JSON"}}}
 const EX=window.EXTRA||[];const TABS=["Assistant","Overview","Keys & Providers","Models","Connect","Settings","Events",...EX.map(x=>x.name)];let tab=Math.max(0,TABS.indexOf(sessionStorage.getItem("aob.tab")||"Assistant")),S=null,M=null,tmp={};
 const I=k=>TXT[k]?h('span',{class:'info',tabindex:'0','data-tip':TXT[k]},'?'):'';
 const ago=t=>!t?"-":(s=>s<90?Math.round(s)+" s":s<5400?Math.round(s/60)+" min":Math.round(s/3600)+" h")(Date.now()/1000-t);
@@ -26,31 +27,76 @@ h("div",{class:"card"},h("h3",{},"Models in catalog"),h("div",{class:"big"},S.mo
 h("div",{class:"card"},h("h3",{},"Applications, last 24 h"),B.anwendungen.length?bars(B.anwendungen.map(a=>[a.app,a.n]),r=>{const a=B.anwendungen.find(x=>x.app===r[0]);return a.n+" requests, "+pct(a.ok,a.n)+" % ok, Ø "+a.lat+" s"}):h("div",{class:"di"},"no requests yet")),
 h("div",{class:"card"},h("h3",{},"Providers, last 24 h"),B.anbieter.length?bars(B.anbieter.map(a=>[a.provider,a.tokens]),r=>{const a=B.anbieter.find(x=>x.provider===r[0]);return a.n+" requests, "+a.tokens+" Tokens"}):h("div",{class:"di"},"no requests yet"))),
 h("div",{class:"g",style:"margin-top:14px"},h("div",{class:"card"},h("h3",{},"The Brain: Organs"),B.organe.map(o=>h("div",{class:"org"},h("b",{},o.name),h("span",{class:"mu"},o.info+(o.ts?" · "+ago(o.ts):"")))),
-h("div",{class:"di",style:"margin-top:8px"},"Honestly: a well-made set of scripts and proto-AI parts (rules, bandit, judge model), not a learned mind. Needles and 0.8B are planned.")),
+h("div",{class:"di",style:"margin-top:8px"},"Honestly: a well-made set of scripts and proto-AI parts (rules, bandit, judge model), not a learned mind.")),
 h("div",{class:"card"},h("h3",{},"Best choice per class"),h("table",{},h("tr",{},h("th",{},"Class"),h("th",{},"Model"),h("th",{},"p"),h("th",{},"n")),
 Object.entries(S.wahl).flatMap(([k,r])=>r.slice(0,2).map((x,i)=>h("tr",{},h("td",{},i?"":k),h("td",{},x[0]+"/"+x[1].split("/").pop()),h("td",{},x[2]),h("td",{},x[3])))))),
 B.ruhende.length?h("div",{class:"card"},h("h3",{},"Resting (immune system)"),B.ruhende.map(r=>h("div",{class:"org"},h("span",{},r.modell),h("span",{class:"mu"},r.grund+", still "+r.noch_s+" s")))):""),
 h("div",{class:"card",style:"margin-top:var(--space-5)"},h("h3",{},"Get Started"),h("p",{class:"mu",style:"margin:0 0 var(--space-2)"},"Add a key, then connect your app. API-OMNI-BRAIN takes care of model choice and routing."),h("div",{class:"overview-actions"},
 h("button",{class:"b",on:{click:()=>go("Keys & Providers")}},"Add Keys"),
 h("button",{class:"s",on:{click:()=>go("Connect")}},"Connect Application"))))}
-async function pruefen(){const t=$("#tok").value.trim();if(!t)return;tmp.res=await api("token/check",{token:t,provider:$("#prov").value});render()}
+async function pruefen(){const btn=$("#btnCheck");const t=KEYSTATE.tok.trim();if(!t)return;if(btn){btn.disabled=true;btn.textContent="Checking…"}tmp.res=await api("token/check",{token:t,provider:KEYSTATE.prov});if(btn){btn.disabled=false;btn.textContent="Check"}render()}
 function keys(){const r=tmp.res,E=tmp.ent;
-return h("div",{},h("div",{class:"card"},h("h3",{},"Add token"),h("div",{class:"row"},h("input",{type:"password",id:"tok",placeholder:"Paste token (never displayed or logged)",autocomplete:"off"}),
-h("select",{id:"prov"},h("option",{value:"auto"},"Auto-detect provider"),S.anbieter.map(a=>h("option",{value:a.id},a.label+(a.art==="eigener"?" (custom)":"")))),h("button",{class:"b",on:{click:pruefen}},"Check")),
-r?h("div",{},r.unbekannt?h("div",{class:"s-limit"},"Provider not recognized. Create as new provider below (enter address)."):
-h("div",{class:r.ok?"s-ok":"s-invalid"},(r.ok?"Valid: ":"Rejected: ")+(r.provider||"")+" · Hash "+r.hash8+" · "+(r.modelle||0)+" Models"+(r.fehler?" · "+r.fehler:"")),
-r.ok?h("button",{class:"b",on:{click:async()=>{const x=await api("token/save",{token:$("#tok").value.trim(),provider:r.provider});tmp={msg:x.duplicate?"Already exists ("+x.slot+")":"Saved in "+x.slot};load()}}},"Save"):""):"",
+const hashMap={};
+S.keys.forEach(k=>{if(!hashMap[k.hash8])hashMap[k.hash8]=[];hashMap[k.hash8].push(k.slot)});
+const byProv={};
+S.anbieter.forEach(a=>{byProv[a.id]={label:a.label,id:a.id,ok:0,invalid:0,unknown:0,other:0,models:0,slots:[]}});
+S.keys.forEach(k=>{
+const p=byProv[k.provider]||{label:k.provider,id:k.provider,ok:0,invalid:0,unknown:0,other:0,models:0,slots:[]};
+if(!byProv[k.provider])byProv[k.provider]=p;
+if(k.status==="ok")p.ok++;else if(k.status==="invalid")p.invalid++;else if(k.status==="unknown")p.unknown++;else p.other++;
+p.models=Math.max(p.models,k.n_models);
+p.slots.push({slot:k.slot,hash8:k.hash8,status:k.status});
+});
+const providersCard=h("div",{class:"card",style:"margin-bottom:14px"},h("h3",{},"Providers"),
+h("div",{class:"pg"},Object.values(byProv).map(p=>{
+const dups=p.slots.filter(s=>hashMap[s.hash8]?.length>1);
+const dupBadge=dups.length?h("span",{class:"badge badge-warn",title:"Duplicate hash8 in slots: "+dups.map(d=>d.slot).join(", ")},"duplicate: "+dups.map(d=>d.slot).join(", ")):"";
+return h("div",{class:"provider-card"},
+h("div",{style:"display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);margin-bottom:var(--space-2)"},
+h("b",{},p.label),dupBadge),
+h("div",{class:"mu",style:"font-size:var(--fs-xs);line-height:1.8"},
+"ok: ",h("span",{class:"s-ok"},p.ok)," · invalid: ",h("span",{class:"s-invalid"},p.invalid)," · unknown: ",h("span",{class:"s-limit"},p.unknown),
+p.other?h("span",{}," · other: "+p.other):"",
+p.models?h("span",{}," · max models: "+p.models):""))})));
+function renderCheckResult(){
+if(!r)return "";
+if(r.error)return h("div",{class:"s-invalid"},"Check failed: "+r.error);
+if(r.gesperrt)return h("div",{class:"s-invalid"},h("div",{},r.frage||"Host not safe"),h("button",{class:"b",id:"btnCheckRetry",style:"margin-top:var(--space-2)",on:{click:async()=>{const btn=$("#btnCheckRetry");if(btn){btn.disabled=true;btn.textContent="Retrying…"};tmp.res=await api("token/check",{token:KEYSTATE.tok.trim(),provider:KEYSTATE.prov,bestaetigt:true});if(btn){btn.disabled=false;btn.textContent="Send anyway"};render()}}},"Send anyway"));
+if(r.unbekannt)return h("div",{class:"s-limit"},"Provider not recognized. Create as new provider below (enter address).");
+const kids=[h("div",{class:r.ok?"s-ok":"s-invalid"},(r.ok?"Valid: ":"Rejected: ")+(r.provider||"")+" · Hash "+r.hash8+" · "+(r.modelle||0)+" Models"+(r.fehler?" · "+r.fehler:""))];
+if(r.ok)kids.push(h("button",{class:"b",id:"btnSave",on:{click:saveKey}},"Save"));
+return h("div",{},...kids);
+}
+async function saveKey(){const btn=$("#btnSave");if(btn){btn.disabled=true;btn.textContent="Saving…"};const x=await api("token/save",{token:KEYSTATE.tok.trim(),provider:r.provider});if(btn){btn.disabled=false;btn.textContent="Save"};if(x.error){showToast("Save failed: "+x.error)}else{tmp={msg:x.duplicate?"Already exists ("+x.slot+")":"Saved in "+x.slot};KEYSTATE.tok="";load()}}
+const checkResult=renderCheckResult();
+return h("div",{},
+providersCard,
+h("div",{class:"card"},h("h3",{},"Add token"),h("div",{class:"row"},h("input",{type:"password",id:"tok",value:KEYSTATE.tok,placeholder:"Paste token (never displayed or logged)",autocomplete:"off",on:{input:e=>{KEYSTATE.tok=e.target.value},keydown:e=>{if(e.key==="Enter")pruefen()}}}),h("button",{class:"b",type:"button","aria-label":"Show or hide the token",on:{click:e=>{const i=$("#tok");if(!i)return;i.type=i.type==="password"?"text":"password";e.target.textContent=i.type==="password"?"Show":"Hide"}}},"Show"),
+h("select",{id:"prov",value:KEYSTATE.prov,on:{change:e=>{KEYSTATE.prov=e.target.value}}},h("option",{value:"auto"},"Auto-detect provider"),S.anbieter.map(a=>h("option",{value:a.id,selected:KEYSTATE.prov===a.id},a.label+(a.art==="eigener"?" (custom)":"")))),
+h("button",{class:"b",id:"btnCheck",on:{click:pruefen}},"Check")),
+checkResult,
 tmp.msg?h("div",{class:"s-ok"},tmp.msg):"",h("div",{class:"di"},"Key file: "+S.keys_file+" · Values stay there (mode 600); the interface shows only the slot and hash.")),
 h("div",{class:"card",style:"margin-top:14px"},h("h3",{},"New or third-party provider (video, image, audio, search, custom services …)"),
-h("div",{class:"row"},h("input",{type:"text",id:"base",placeholder:"API base URL, e.g. https://api.example.com/v1"}),h("input",{type:"text",id:"lab",placeholder:"Name (optional)"}),
-h("button",{class:"b",on:{click:async()=>{tmp.ent=await api("anbieter/entdecke",{base:$("#base").value,token:$("#tok").value.trim(),label:$("#lab").value});render()}}},"Discover")),
-E?(E.fehler?h("div",{class:"s-invalid"},E.fehler):h("div",{},h("div",{class:"s-ok"},"Found: "+E.id+" · Access "+E.auth.header+" · List "+E.liveness+" · "+E.modelle.length+" Models"),
-h("div",{},"Capabilities: "+E.faehigkeiten.join(", ")+(E.hinweis?" ("+E.hinweis+")":"")),h("div",{class:"di"},"Only chat is tested for content; video/image/audio are checked for availability and access (jobs consume credit)."),
-h("button",{class:"b",on:{click:async()=>{await api("anbieter/speichern",{profile:E,token:$("#tok").value.trim()});tmp={msg:"Provider "+E.id+" created"};load()}}},"Create and scan"))):""),
+h("div",{class:"row"},h("input",{type:"text",id:"base",value:KEYSTATE.base,placeholder:"API base URL, e.g. https://api.example.com/v1",on:{input:e=>{KEYSTATE.base=e.target.value;KEYSTATE.ok=false}}}),
+h("input",{type:"text",id:"lab",value:KEYSTATE.lab,placeholder:"Name (optional)",on:{input:e=>{KEYSTATE.lab=e.target.value}}}),
+h("button",{class:"b",id:"btnDiscover",on:{click:async()=>{const btn=$("#btnDiscover");if(btn){btn.disabled=true;btn.textContent="Discovering…"};tmp.ent=await api("anbieter/entdecke",{base:KEYSTATE.base,token:KEYSTATE.tok.trim(),label:KEYSTATE.lab});if(btn){btn.disabled=false;btn.textContent="Discover"};render()}}},"Discover")),
+E?(()=>{
+if(E.error)return h("div",{class:"s-invalid"},"Discover failed: "+E.error);
+if(E.gesperrt)return h("div",{class:"s-invalid"},h("div",{},E.frage||"Host not safe"),h("button",{class:"b",style:"margin-top:var(--space-2)",on:{click:async()=>{const btn=$("#btnDiscoverRetry");if(btn){btn.disabled=true;btn.textContent="Retrying…"};tmp.ent=await api("anbieter/entdecke",{base:KEYSTATE.base,token:KEYSTATE.tok.trim(),label:KEYSTATE.lab,bestaetigt:true});KEYSTATE.ok=true;if(btn){btn.disabled=false;btn.textContent="Send anyway"};render()}}},"Send anyway"));
+if(E.fehler)return h("div",{class:"s-invalid"},E.fehler);
+return h("div",{},h("div",{class:"s-ok"},"Found: "+E.id+" · Access "+(E.auth?.header||"unknown")+" · List "+E.liveness+" · "+(E.modelle?.length||0)+" Models"),
+h("div",{},"Capabilities: "+(E.faehigkeiten||[]).join(", ")+(E.hinweis?" ("+E.hinweis+")":"")),
+h("div",{class:"di"},"Only chat is tested for content; video/image/audio are checked for availability and access (jobs consume credit)."),
+h("button",{class:"b",id:"btnCreate",on:{click:async()=>{const btn=$("#btnCreate");if(btn){btn.disabled=true;btn.textContent="Creating…"};await api("anbieter/speichern",{profile:E,token:KEYSTATE.tok.trim(),bestaetigt:!!KEYSTATE.ok});if(btn){btn.disabled=false;btn.textContent="Create and scan"};tmp={msg:"Provider "+E.id+" created"};KEYSTATE.tok="";load()}}},"Create and scan"));
+})():""),
 h("div",{class:"card",style:"margin-top:14px"},h("h3",{},"Existing Keys"),h("table",{},h("tr",{},["Slot","Provider","Hash","Status","Models","Checked","In Routing",""].map(x=>h("th",{},x))),
-S.keys.map(k=>h("tr",{},h("td",{},k.slot),h("td",{},k.provider),h("td",{},k.hash8),h("td",{class:"s-"+k.status},k.status),h("td",{},k.n_models),h("td",{},ago(k.checked)),
+S.keys.map(k=>{
+const dup=hashMap[k.hash8]?.filter(s=>s!==k.slot).join(", ");
+return h("tr",{},h("td",{},k.slot),h("td",{},k.provider),
+h("td",{},k.hash8,dup?h("span",{class:"mu",style:"display:block;font-size:var(--fs-xs);color:var(--wa)","data-tip":"Same key as "+dup},"same key as "+dup):""),
+h("td",{class:"s-"+k.status},k.status),h("td",{},k.n_models),h("td",{},ago(k.checked)),
 h("td",{},h("input",{type:"checkbox",checked:!k.aus,on:{change:async e=>{await api("settings",{slot:k.slot,aus:!e.target.checked});load()}}})),
-h("td",{},h("button",{class:"b",on:{click:async()=>{if(confirm("Key "+k.slot+" ("+k.hash8+") remove from the key file? It will be backed up first."))await api("token/remove",{slot:k.slot,hash8:k.hash8,eigener:S.anbieter.some(a=>a.id===k.provider&&a.art==="eigener")}),load()}}},"Remove"))))))) }
+h("td",{},h("button",{class:"b",on:{click:async()=>{if(confirm("Key "+k.slot+" ("+k.hash8+") remove from the key file? It will be backed up first."))await api("token/remove",{slot:k.slot,hash8:k.hash8,eigener:S.anbieter.some(a=>a.id===k.provider&&a.art==="eigener")}),load()}}},"Remove")))}))))}
 function modelle(){
   if(!M)return h("div",{class:"card",style:"padding:var(--space-6);text-align:center"},h("div",{class:"pill warn"},"Loading models …"));
   const f=(tmp.f||"").toLowerCase();
@@ -256,7 +302,7 @@ h("p",{class:"hint"},"Events are updated on the next run.")))}
 function showToast(msg){
   let el=document.getElementById("toast");
   if(!el){
-    el=h("div",{id:"toast",style:"position:fixed;bottom:24px;right:24px;z-index:200;background:var(--bg-elev);border:1px solid var(--ac);color:var(--ac);padding:10px 16px;border-radius:var(--radius);box-shadow:var(--shadow-3);font-size:var(--fs-sm);font-weight:600;opacity:0;transform:translateY(10px);transition:all var(--trans-base) var(--ease)"});
+    el=h("div",{id:"toast",role:"status","aria-live":"polite",style:"position:fixed;bottom:24px;right:24px;z-index:200;background:var(--bg-elev);border:1px solid var(--ac);color:var(--ac);padding:10px 16px;border-radius:var(--radius);box-shadow:var(--shadow-3);font-size:var(--fs-sm);font-weight:600;opacity:0;transform:translateY(10px);transition:all var(--trans-base) var(--ease)"});
     document.body.appendChild(el);
   }
   el.textContent=msg;
@@ -283,7 +329,7 @@ const BAN=h("div",{id:"ban"});let banKey="";
 function banner(){const k=JSON.stringify(Object.entries(S.harness||{}).filter(([n,v])=>v.angemeldet&&!v.an));if(k===banKey)return;banKey=k;BAN.replaceChildren(anfragen())}
 const VIEWS={"Assistant":assistent,"Overview":uebersicht,"Keys & Providers":keys,"Models":modelle,"Connect":verbinden,"Settings":einst,"Events":ereig};
 const tname=()=>TABS[tab];
-function navbar(){const n=$("#nav");if(n.children.length!==TABS.length)n.replaceChildren(...TABS.map((t,i)=>h("button",{on:{click:()=>go(i)}},t)));[...n.children].forEach((b,i)=>b.classList.toggle("on",i===tab))}
+function navbar(){const n=$("#nav");if(n.children.length!==TABS.length)n.replaceChildren(...TABS.map((t,i)=>h("button",{role:"tab",on:{click:()=>go(i)}},t)));n.setAttribute("role","tablist");[...n.children].forEach((b,i)=>{b.classList.toggle("on",i===tab);b.setAttribute("aria-selected",i===tab?"true":"false")})}
 function go(x){const was=tab;tab=typeof x==="string"?TABS.indexOf(x):x;if(tab<0)tab=0;try{sessionStorage.setItem("aob.tab",tname())}catch(e){}
   if(tname()==="Models"&&!M)api("modelle").then(r=>{M=r;if(tname()==="Models")render()});render(tab!==was)}
 function render(fresh){if(!S)return;head();banner();navbar();const m=$("#main"),y=window.scrollY;m.classList.toggle("fx",!!fresh);

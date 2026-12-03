@@ -30,10 +30,19 @@
     .as-col{max-width:820px;margin:0 auto;padding:0 20px;width:100%}
     .as-msg{display:flex;gap:12px;margin:0 0 22px}
     .as-msg.u{justify-content:flex-end}
-    .as-av{flex:0 0 28px;height:28px;border-radius:50%;background:var(--ac-bg);border:1px solid rgba(200,240,58,.35);display:flex;align-items:center;justify-content:center;color:var(--ac);font-size:12px;font-weight:700}
-    .as-bub{min-width:0;line-height:1.65;overflow-wrap:anywhere}
-    .as-msg.u .as-bub{max-width:min(680px,88%);padding:10px 14px;background:var(--ac-bg);border:1px solid rgba(200,240,58,.28);border-radius:16px 16px 4px 16px;color:var(--ink);white-space:pre-wrap}
-    .as-msg.a .as-bub{flex:1;padding-top:3px;color:var(--ink-dim)}
+    .as-av{flex:0 0 32px;height:32px;border-radius:50%;background:var(--ac-bg);border:1px solid rgba(200,240,58,.35);display:flex;align-items:center;justify-content:center;color:var(--ac);font-size:12px;font-weight:700}
+    .as-bub{min-width:0;line-height:1.65;overflow-wrap:anywhere;animation:msgIn 0.16s ease-out}
+    .as-msg.u .as-bub{padding:10px 14px;background:var(--ac-bg);border:1px solid rgba(200,240,58,.28);border-radius:16px 16px 4px 16px;color:var(--ink);white-space:pre-wrap}
+    .as-msg.a .as-bub{padding:10px 14px;background:var(--glass);border:1px solid var(--line);border-radius:4px 16px 16px 16px;color:var(--ink-dim);white-space:pre-wrap;box-shadow:0 2px 8px rgba(0,0,0,0.1)}
+    .as-wrap{display:flex;flex-direction:column;min-width:0;max-width:min(720px,88%)}
+    .as-msg.u .as-wrap{align-items:flex-end}
+    .as-msg.a .as-wrap{align-items:flex-start}
+    .as-msg .as-av,.as-msg>svg,.as-msg>img{flex:0 0 32px}
+    .as-ts{font-size:11px;color:var(--ink-subtle);margin-top:4px;opacity:0}
+    .as-ts.show{animation:tsFade 0.16s ease-out forwards}
+    @keyframes msgIn{0%{opacity:0;transform:translateY(10px)}100%{opacity:1;transform:translateY(0)}}
+    @keyframes tsFade{0%{opacity:0}100%{opacity:1}}
+    @media (prefers-reduced-motion){.as-bub,.as-ts.show{animation:none}}
     .as-bub p{margin:0 0 10px;white-space:pre-wrap}
     .as-bub ul,.as-bub ol{margin:0 0 10px;padding-left:22px}
     .as-bub pre{position:relative;margin:0 0 10px;padding:12px 14px;overflow:auto;background:var(--bg-input);border:1px solid var(--line);border-radius:var(--radius);font:12.5px/1.55 var(--font-mono)}
@@ -167,7 +176,7 @@
   function push(c, m) {
     m.ts = Date.now(); c.m.push(m); if (c.m.length > MAXM) c.m.splice(0, c.m.length - MAXM);
     c.ts = m.ts; st.list.sort((a, b) => b.ts - a.ts); save();
-    if (c.id === st.cur) { const t = col.querySelector(".as-typing"); if (t) t.remove(); const hl = col.querySelector(".as-hello"); if (hl) hl.remove(); col.querySelectorAll(".as-regen").forEach(x => x.remove()); col.append(msgNode(m, c)); toEnd(); }
+    if (c.id === st.cur) { const t = col.querySelector(".as-typing"); if (t) t.remove(); const hl = col.querySelector(".as-hello"); if (hl) hl.remove(); col.querySelectorAll(".as-regen").forEach(x => x.remove()); col.append(msgNode(m, c)); toEnd(); showTimestamps(); }
     drawSide();
   }
   function del(c) {
@@ -196,7 +205,7 @@
   function drawModes() {
     modes.replaceChildren(...MODES.map(([k, l]) => h("button", { type: "button", class: "as-mode" + (k === mode ? " on" : ""), on: { click: () => { mode = k; drawModes(); ta.focus(); } } }, l)));
     ta.placeholder = PLACE[mode];
-    hint.replaceChildren(notice ? h("span", { class: "as-warn" }, notice) : "Free models can be wrong. Never paste keys here. Chats stay in this browser. Ctrl+K searches.");
+    hint.replaceChildren(notice ? h("span", { class: "as-warn" }, notice) : "Free models can be wrong. Paste an API key to check and save it locally. Chats stay in this browser. Ctrl+K searches.");
   }
   function drawBar() { const c = cur(); ti.textContent = c ? c.t : "New chat"; }
   function toEnd() { if (stick) thread.scrollTop = thread.scrollHeight; }
@@ -253,13 +262,95 @@
       (u.news || []).length ? h("div", { class: "as-sec" }, h("h4", {}, "Suitable news"), u.news.map(x => h("div", { class: "rd-item" }, ru.link ? ru.link(x.link, x.titel) : A(x.link, x.titel)))) : "",
       u.eingeordnet_von ? h("p", { class: "mu" }, "Categorized by: " + u.eingeordnet_von) : "");
   }
-  function msgNode(m, c) {
-    if (m.r === "u") return h("div", { class: "as-msg u" }, h("div", { class: "as-bub" }, m.c));
-    const last = c.m[c.m.length - 1] === m;
-    const body = m.k === "search" ? searchNode(m) : m.k === "uc" ? ucNode(m) : h("div", { class: m.err ? "as-err" : "" }, md(m.c));
-    return h("div", { class: "as-msg a" }, h("div", { class: "as-av" }, "A"), h("div", { class: "as-bub" }, body, actions(m.proposal), meta(m, c, last)));
+  /* a new free API the radar found; OMNI shows at most two a day and learns from the answer */
+  function offer(c, o) { push(c, { r: "a", k: "offer", c: "New free API: " + (o.name || ""), res: o }); }
+  function offerNode(m) {
+    const o = m.res || {}, ru = RU();
+    const answer = async a => { try { await post("angebot/antwort", { id: o.id, antwort: a }); } catch (e) { /* offline: the answer is kept here */ } m.done = a; save(); drawThread(); };
+    return h("div", {},
+      h("p", {}, h("b", {}, "New free API found: "), o.name || ""),
+      o.beschr ? h("p", { class: "mu" }, String(o.beschr).slice(0, 300)) : "",
+      h("div", { class: "as-row" }, ru.link ? ru.link(o.url, o.url) : A(o.url, o.url)),
+      m.done === "ja" ? h("div", { class: "as-acts" }, h("span", { class: "mu" }, "Noted. Add its key once you have one. "),
+          h("button", { class: "b", type: "button", on: { click: () => window.goTab("Keys & Providers") } }, "Open Keys & Providers"))
+        : m.done ? h("p", { class: "mu" }, "OK, fewer offers like this from now on.")
+        : h("div", { class: "as-acts" },
+            h("button", { class: "b", type: "button", on: { click: () => answer("ja") } }, "Interested"),
+            h("button", { class: "b", type: "button", on: { click: () => answer("nein") } }, "Not interested")),
+      h("p", { class: "mu" }, "OMNI offers at most two new APIs a day. Free quotas change, check the provider's page."));
   }
-  const typing = () => h("div", { class: "as-msg a as-typing" }, h("div", { class: "as-av" }, "A"), h("div", { class: "as-bub" }, h("span", { class: "as-dots" }, h("span"), h("span"), h("span"))));
+  function createUserAvatar() {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("width", "32");
+    svg.setAttribute("height", "32");
+    svg.setAttribute("viewBox", "0 0 32 32");
+    svg.setAttribute("fill", "none");
+    svg.style.borderRadius = "50%";
+    svg.style.background = "var(--glass-strong)";
+    
+    const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    circle.setAttribute("cx", "16");
+    circle.setAttribute("cy", "12");
+    circle.setAttribute("r", "5");
+    circle.setAttribute("fill", "var(--ink-subtle)");
+    
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", "M6 30C6 23 10 19 16 19C22 19 26 23 26 30Z");
+    path.setAttribute("fill", "var(--ink-subtle)");
+    
+    svg.appendChild(circle);
+    svg.appendChild(path);
+    return svg;
+  }
+  function createAssistantAvatar() {
+    const img = document.createElement("img");
+    img.src = "/icon.png";
+    img.style.width = "32px";
+    img.style.height = "32px";
+    img.style.borderRadius = "50%";
+    img.style.objectFit = "cover";
+    img.style.border = "1px solid var(--ac)";
+    img.onerror = () => {
+      img.style.display = "none";
+      const span = document.createElement("span");
+      span.textContent = "A";
+      span.style.width = "32px";
+      span.style.height = "32px";
+      span.style.borderRadius = "50%";
+      span.style.background = "var(--glass-strong)";
+      span.style.border = "1px solid var(--ac)";
+      span.style.display = "flex";
+      span.style.alignItems = "center";
+      span.style.justifyContent = "center";
+      span.style.color = "var(--ac)";
+      span.style.fontSize = "12px";
+      span.style.fontWeight = "700";
+      img.parentNode.replaceChild(span, img);
+    };
+    return img;
+  }
+  function msgNode(m, c) {
+    if (m.r === "u") {
+      const bubble = h("div", { class: "as-bub" }, m.c);
+      const ts = h("div", { class: "as-ts" }, hm(m.ts));
+      return h("div", { class: "as-msg u" }, h("div", { class: "as-wrap" }, bubble, ts), createUserAvatar());
+    }
+    const last = c.m[c.m.length - 1] === m;
+    const body = m.k === "search" ? searchNode(m) : m.k === "uc" ? ucNode(m) : m.k === "offer" ? offerNode(m) : h("div", { class: m.err ? "as-err" : "" }, md(m.c));
+    const bubble = h("div", { class: "as-bub" }, body, actions(m.proposal));
+    return h("div", { class: "as-msg a" }, createAssistantAvatar(), h("div", { class: "as-wrap" }, bubble, meta(m, c, last)));
+  }
+  function typing() {
+    const bubble = h("div", { class: "as-bub" }, h("span", { class: "as-dots" }, h("span"), h("span"), h("span")));
+    return h("div", { class: "as-msg a as-typing" }, createAssistantAvatar(), h("div", { class: "as-wrap" }, bubble));
+  }
+  function showTimestamps() {
+    document.querySelectorAll(".as-ts").forEach(ts => {
+      if (!ts.classList.contains("show")) {
+        setTimeout(() => ts.classList.add("show"), 10);
+      }
+    });
+  }
 
   function drawThread() {
     const c = cur();
@@ -268,12 +359,13 @@
     else c.m.forEach(m => col.append(msgNode(m, c)));
     if (c && busy[c.id]) col.append(typing());
     drawBar(); drawBtn(); toEnd();
+    showTimestamps();
   }
   function drawBtn() { const c = cur(), b = c && busy[c.id]; sendB.textContent = b ? "Stop" : "Send"; sendB.classList.toggle("stop", !!b); }
   function redraw() { drawSide(); drawThread(); }
 
   /* ---------- sending ---------- */
-  const history = c => c.m.filter(m => !m.err).map(m => ({ role: m.r === "u" ? "user" : "assistant", content: String(m.c || "").slice(0, 2000) })).filter(m => m.content);
+  const history = c => c.m.filter(m => !m.err && m.k !== "offer").map(m => ({ role: m.r === "u" ? "user" : "assistant", content: String(m.c || "").slice(0, 2000) })).filter(m => m.content);
   const title = (c, t, m0) => { if (c.m.filter(m => m.r === "u").length === 1) c.t = (m0 === "search" ? "🔎 " : m0 === "uc" ? "💡 " : "") + t.replace(/\s+/g, " ").slice(0, 46); };
   async function models(q) {
     if (Date.now() - MC.ts > 60000) { try { MC = { ts: Date.now(), rows: await api("modelle") }; } catch (e) { MC = { ts: Date.now(), rows: [] }; } }
@@ -300,6 +392,7 @@
         const r = await post("chat", { messages: history(c) }, ctl.signal);
         if (ctl.signal.aborted) return;
         if (r.reply) push(c, { r: "a", c: r.reply, model: r.model, proposal: r.proposal });
+        if (r.reply && r.angebot && r.angebot.id) offer(c, r.angebot);
         else push(c, { r: "a", c: "Error: " + (r.error || "no answer"), err: true });
       }
     } catch (e) {
@@ -325,7 +418,7 @@
       else if (["usecase", "uc"].includes(k)) { m0 = "uc"; t = sl[2].trim(); }
       if (!t) return;
     }
-    if (SECRET.test(t)) { ta.value = ""; ta.style.height = ""; notice = "That looked like an API key, so it was not sent and not saved. Add keys in the tab “Keys & Providers”."; drawModes(); return; }
+    if (SECRET.test(t)) { ta.value = ""; ta.style.height = ""; if (c.id === st.cur) { col.append(typing()); toEnd(); drawBtn(); } try { const r = await post("key/aufnehmen", {text: t}); t = ""; push(c, { r: "u", c: r.masked }); if (r.reply) { push(c, { r: "a", c: r.reply, model: r.model, proposal: r.proposal, err: !r.results || r.results.length === 0 }); } if (r.rest) { await run(c, r.masked, m0); } } catch (e) { push(c, { r: "a", c: "Error: the key was NOT saved (request failed). Please try again.", err: true }); } drawModes(); return; }
     if (m0 === "uc" && t.length < 5) { notice = "Describe the use case in a few more words."; drawModes(); return; }
     notice = ""; ta.value = ""; ta.style.height = ""; stick = true;
     push(c, { r: "u", c: t }); title(c, t, m0); drawBar(); drawModes();
@@ -365,6 +458,7 @@
     window.RR_HOOK = () => { if (!root.isConnected) return false; drawThread(); return true; };
     if (!st.list.length) newChat(); else if (!cur()) st.cur = st.list[0].id;
     drawModes(); redraw();
+    post("angebot", {}).then(o => { if (o && o.id) offer(cur() || newChat(), o); }).catch(() => {});   // at most twice a day, server decides
   }
   function view() {
     if (!built) build();

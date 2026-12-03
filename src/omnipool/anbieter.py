@@ -186,7 +186,7 @@ def entdecke(base, token, label=None, analyst=None):
     hinweis = ""
     if not caps and analyst:
         txt = analyst('An unknown API responded to GET %s with (truncated):\n%s\n\nWhat capabilities does it have? Reply ONLY with a JSON list of: chat, video, image, audio, embedding, rerank, '
-                      "vision, suche, sonstiges." % (path or "/", body[:2500].decode("utf-8", "replace")))
+                      "vision, suche, sonstiges." % (path or "/", body[:2500].decode("utf-8", "replace").replace(token, "***") if token else body[:2500].decode("utf-8", "replace")))
         caps = {c: [] for c in re.findall(r"chat|video|bild|audio|embedding|rerank|vision|suche|sonstiges", txt or "")} or {}
         hinweis = 'Capabilities estimated by the analysis model (response format only, never the key)'
     return {"id": pid, "label": label or pid, "base": root, "auth": {"header": hdr, "prefix": pre}, "liveness": path or "/", "faehigkeiten": sorted(caps) or ["unbekannt"],

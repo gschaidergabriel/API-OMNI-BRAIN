@@ -3,11 +3,15 @@
   /v1/messages (+count_tokens)              Anthropic-compatible (Claude Code via ANTHROPIC_BASE_URL)
   /x/<provider>/<path>                      authenticated pass-through with key rotation (video, image, audio, embeddings, search ... any API of a known provider)
 Every application gets its own key (derived from the app key) and can be switched off; the UI/API need the header X-Omnipool and a local Host (no cross-site calls)."""
+import errno
+import gc
 import hashlib
 import hmac
 import json
 import os
 import re
+import resource
+import sys
 import threading
 import time
 import urllib.error
@@ -15,13 +19,29 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import anbieter as AN
-from . import assistent, core, gehirn, integrieren, quarantaene, radar, sicher, selfservice
+from . import assistent, core, entitaet, gehirn, grok, integrieren, quarantaene, radar, sicher, selfservice, switchyard, vorstufe, angebote, smallh_bridge, web
+from . import chatgpt_bridges as CB
+from . import github as GH
+from . import berater, faehigkeiten, gwt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VERSION = "1.5.0"
 STATE = {"lauf": False, "ts": 0.0, "fehler": "", "start": time.time()}
 LABEL = {"claude_code": "Claude Code", "hermes": "Hermes Agent", "grokbot": "Grokbot", "crush": "Crush", "aider": "Aider", "openai": 'Other OpenAI-compatible applications'}
 
+
+
+_THOUGHT = re.compile(r"<\|channel>.*?<channel\|>", re.S)
+
+
+def strip_thought(text):
+    """some free models (Gemma-style) put their reasoning channel into the answer text: '<|channel>thought ...<channel|>answer'. Remove the closed block; text before a lone closing marker is reasoning too"""
+    if "<channel|>" not in text:
+        return text
+    out = _THOUGHT.sub("", text)
+    if "<channel|>" in out:
+        out = out.rsplit("<channel|>", 1)[1]
+    return out.strip()
 
 def harness_key(app):
     return "op-%s-%s" % (app, hmac.new(core.settings()["app_key"].encode(), app.encode(), hashlib.sha256).hexdigest()[:24])
@@ -79,59 +99,127 @@ def starte_lauf(max_modelle=None):
         STATE.update(lauf=True, fehler="")
         try:
             core.lauf(max_modelle or core.settings()["max_modelle"])
+            faehigkeiten.lauf(core.db(), limit=20)          # embedding / audio / vision / tts models the chat run never touches
         except Exception as e:  # noqa: BLE001
             STATE["fehler"] = type(e).__name__
+        finally:
+            core.close_thread_dbs()
         STATE.update(lauf=False, ts=time.time())
     threading.Thread(target=go, daemon=True).start()
     return True
 
 
+_TL = threading.local()
+
+
+def _tc():
+    """one connection per thread (the workspace thread must not open a new one every cycle)"""
+    if getattr(_TL, "c", None) is None:
+        _TL.c = core.db()
+    return _TL.c
+
+
+def pool_frage(c):
+    """the Pool Brain asks one of its own free models (advisor organ)"""
+    def frage(body, klasse):
+        r = beschaffe(c, waehle_kandidaten(c, {"model": "omnipool-auto"}, klasse), body, False, "advisor", klasse)
+        return (None, r[1]) if r[0] is None else (r[0]["choices"][0]["message"].get("content") or "", "%s/%s" % (r[1], r[2]))
+    return frage
+
+
+def _organ_sonde(b):
+    """workspace handler: a new key -> probe what it can do; new ok capabilities -> the advisor gets the floor"""
+    c = _tc()
+    res = faehigkeiten.lauf(c, limit=20)
+    if res["ok"] or b["inhalt"].get("slot") == "boot":
+        gwt.melde(c, "Sonde", "sonde", res, 0.6)
+
+
+def _organ_berater(b):
+    c = _tc()
+    if berater.vorschlaege(c, pool_frage(c)):
+        berater.export_unified(c, os.path.expanduser("~/.local/share/agentzero/unified.db"))
+        gwt.melde(c, "Berater", "idee", {"neu": True}, 0.3)
+
+
+def verdrahte():
+    gwt.abonniere("neuer_key", _organ_sonde)
+    gwt.abonniere("sonde", _organ_berater)
+    gwt.melde(core.db(), "Scanner", "neuer_key", {"slot": "boot"}, 0.5)       # one start-up pass: probe, then advise (the advisor is capped per day)
+
+
 def planer():
     """Planer organ: first run soon after start (bigger when the catalogue is empty), then every lauf_min minutes unless the machine is busy"""
     time.sleep(10)
+    s = {"max_modelle": 8, "lauf_min": 30}
     while True:
-        s = core.settings()
-        try:
+        try:                                            # everything inside: one failure (EMFILE, DB busy) must not end the planner thread for good
+            s = core.settings()
             leer = core.db().execute("SELECT COUNT(*) FROM modell WHERE n_try>0").fetchone()[0] == 0
             if not core.aus() and not gehirn.busy():
                 starte_lauf(20 if leer else s["max_modelle"])
+            grok.wache()
             gehirn.drift(core.db())
             radar.zyklus(core.db(), gehirn.busy())
         except Exception as e:  # noqa: BLE001
             STATE["fehler"] = type(e).__name__
+        finally:
+            core.close_thread_dbs()
         time.sleep(300 if gehirn.busy() else max(300, s["lauf_min"] * 60))
 
 
 # ------------------------------------------------------------------ upstream with failover
 def beschaffe(c, cands, body, stream, app, klasse):
+    """smallH bridge: <= 20 upstream calls at once (queue), learned per-model caps, least-loaded key"""
+    return smallh_bridge.run(_beschaffe, c, cands, body, stream, app, klasse)
+
+
+def _beschaffe(c, cands, body, stream, app, klasse):
     """first candidate that answers: -> (response or parsed json, provider, model, started) or (None, [errors])"""
     fehler = []
     for p, m in cands:
-        cur = body
+        cur = entitaet.rahme_body(body, entitaet.rahmen_fuer(c, p, m, klasse))     # smallH: calibrated frame for this model and class, if any
         for versuch in range(2):
-            tok = gehirn.key_waehlen(p, m)
+            tok = smallh_bridge.key_waehlen(p, m)
             if not tok:
                 fehler.append('%s: no free key' % p)
                 break
+            cur, pl = smallh_bridge.plan_body(p, m, cur, tok)
+            if pl is not None and pl.dead:
+                fehler.append('%s/%s: retired (smallH caps)' % (p, m))
+                break
+            est_in = len(json.dumps(cur.get("messages", []))) // 3 + 50
             rq = urllib.request.Request(core.chat_url(p), json.dumps({**cur, "model": m}).encode(),
                                         {**core.auth_kopf(p, tok), "Content-Type": "application/json", "User-Agent": "API-OMNI-BRAIN/1.0"})
             t0 = time.time()
             try:
-                r = urllib.request.urlopen(rq, timeout=60 if stream else 120)
+                with smallh_bridge.use_key(tok):
+                    r = urllib.request.urlopen(rq, timeout=max(entitaet.timeout_fuer(c, p, m, stream), (pl.timeout if pl is not None and not stream else 0)))
                 if stream:
                     return r, p, m, t0
                 js = json.loads(r.read().decode())
+                smallh_bridge.learn(p, m, 200, json.dumps({"usage": js.get("usage")}), time.time() - t0, cur.get("max_tokens"), est_in)
                 msg = js["choices"][0]["message"]
+                msg = {**msg, "content": strip_thought(msg.get("content"))} if isinstance(msg, dict) and isinstance(msg.get("content"), str) else msg
                 if not (msg.get("content") or msg.get("tool_calls")):
                     if versuch == 0 and js["choices"][0].get("finish_reason") == "length":          # a thinking model spent the whole budget on reasoning: give it room once
-                        cur = {**body, "max_tokens": min(8192, max(2048, 6 * int(body.get("max_tokens") or 512)))}
+                        cur = {**cur, "max_tokens": min(8192, max(2048, 6 * int(body.get("max_tokens") or 512)))}
                         continue
                     gehirn.lerne(c, app, klasse, p, m, False, time.time() - t0, status=200)
                     fehler.append('%s/%s: empty response' % (p, m))
                     break
                 gehirn.gut(p, m)
+                entitaet.beobachte(c, p, m, klasse, True, time.time() - t0)   # smallH: success counts for the entity that served it
                 return js, p, m, t0
             except urllib.error.HTTPError as e:
+                try:
+                    etxt = e.read().decode("utf-8", "replace")[:4000]
+                except Exception:  # noqa: BLE001
+                    etxt = ""
+                nxt = smallh_bridge.learn(p, m, e.code, etxt, time.time() - t0, cur.get("max_tokens"), est_in)
+                if nxt and versuch == 0:                                   # the provider named its real limit: retry once with it
+                    cur = {**cur, "max_tokens": nxt}
+                    continue
                 if e.code == 429:
                     ra = str(e.headers.get("Retry-After", ""))
                     gehirn.limit(p, m, tok, int(ra) if ra.isdigit() else 90)
@@ -237,6 +325,7 @@ def sse(msg):
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "API-OMNI-BRAIN"
+    timeout = 120                      # socket timeout of the client connection: a stalled client / idle keep-alive no longer holds a thread and an fd forever
 
     def log_message(self, *a):
         pass
@@ -254,8 +343,8 @@ class H(BaseHTTPRequestHandler):
 
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
-        if n > 8 << 20:
-            raise ValueError('Request too large')
+        if n < 0 or n > 8 << 20:                                   # a negative length would make rfile.read() wait for EOF (unbounded read)
+            raise ValueError('Request too large or length invalid')
         raw = self.rfile.read(n) if n else b""
         return raw
 
@@ -310,11 +399,31 @@ class H(BaseHTTPRequestHandler):
             return self.senden(401, {"error": "unknown application or wrong key"})
         return self.senden(200, {"name": name, "status": "approved" if e.get("an") else "pending" if e.get("angemeldet") else "denied"})
 
+    def health(self):
+        """cheap liveness/readiness probe, no header needed (local Host only): 200 {"ok": true} or 503 when the process is starving (fds nearly gone, DB unreadable)"""
+        n, lim = fd_stand()
+        db_ok = True
+        try:
+            core.db().execute("SELECT 1").fetchone()
+        except Exception:  # noqa: BLE001
+            db_ok = False
+        ok = db_ok and n < 0.9 * lim
+        return self.senden(200 if ok else 503, {"ok": ok, "version": VERSION, "fds": n, "fd_limit": lim, "db": db_ok,
+                                                "uptime_s": int(time.time() - STATE["start"]), "lauf": STATE["lauf"]})
+
     def route(self, meth):
+        try:
+            return self._route(meth)
+        finally:
+            core.close_thread_dbs()                                  # sqlite connections are not freed by refcount: close what this request opened
+
+    def _route(self, meth):
         try:
             if not self.lokal():
                 return self.senden(403, {"error": 'local only'})
             path = self.path.split("?")[0]
+            if meth == "GET" and path in ("/health", "/healthz"):
+                return self.health()
             if meth == "GET" and path in ("/", "/index.html"):
                 return self.senden(200, core.res("ui.html"), "text/html; charset=utf-8")
             if meth == "GET" and path in ("/icon.png", "/favicon.ico"):
@@ -324,7 +433,7 @@ class H(BaseHTTPRequestHandler):
                     return self.senden(200, core.res(path[1:]), "image/png")
                 except (OSError, FileNotFoundError):
                     return self.senden(404, {"error": "unknown"})
-            if meth == "GET" and path in ("/ui.css", "/ui.js", "/ui_radar.js", "/ui_assistant.js", "/ui_manual.js", "/texte.json", "/manual.json"):
+            if meth == "GET" and path in ("/ui.css", "/ui.js", "/ui_radar.js", "/ui_grok.js", "/ui_switchyard.js", "/ui_assistant.js", "/ui_manual.js", "/texte.json", "/manual.json"):
                 return self.senden(200, core.res(path[1:]), {"css": "text/css", "js": "text/javascript", "json": "application/json"}[path.rsplit(".", 1)[1]] + "; charset=utf-8")
             base = "http://127.0.0.1:%d" % self.server.server_address[1]
             if meth == "GET" and path in ("/integrate", "/integrate.md", "/llms.txt"):
@@ -342,6 +451,8 @@ class H(BaseHTTPRequestHandler):
             if path.startswith("/api/"):
                 if self.headers.get("X-Omnipool") != "1":
                     return self.senden(403, {"error": 'Header X-Omnipool missing'})
+                if meth == "GET" and path == "/api/smallh":
+                    return self.senden(200, smallh_bridge.stats())
                 return self.api(meth, path[5:])
             if path.startswith("/v1/") or path.startswith("/x/"):
                 return self.harness(meth, path)
@@ -357,17 +468,31 @@ class H(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+    # ---------------- shared key check/save logic
+    def _check_token(self, c, provider, token):
+        """Check a token against a provider. Returns dict with ok, provider, hash8, modelle, status, fehler, unbekannt."""
+        if provider in core.custom():
+            r = AN.check(core.custom()[provider], token)
+            return {"ok": r["ok"], "provider": provider, "hash8": core.token_hash(token), "modelle": len(r["models"]), "status": r["status"], "fehler": None, "unbekannt": False}
+        r = core.TC.check(provider, token)
+        if r.get("provider") == "auto" or (provider == "auto" and not r.get("provider")):
+            return {"ok": False, "provider": "auto", "hash8": r.get("hash8"), "modelle": 0, "status": r.get("status"), "fehler": r.get("error"), "unbekannt": True}
+        return {"ok": r["ok"], "provider": r["provider"], "hash8": r["hash8"], "modelle": len(r.get("models") or []), "status": r.get("status"), "fehler": r.get("error"), "unbekannt": False, "hinweis": r.get("extra")}
+
+    def _save_token(self, c, provider, token):
+        """Save a token for a provider. Returns dict with slot, hash8, duplicate."""
+        if provider in core.custom():
+            slot = AN.key_save(provider, token)
+            return {"slot": slot, "hash8": core.token_hash(token), "duplicate": False}
+        core.keys_file()
+        res = core.TC.save(provider, token)
+        return {"slot": res.get("slot"), "hash8": res.get("hash8"), "duplicate": res.get("duplicate", False)}
+
     # ---------------- UI API
     def api(self, meth, p):
         c, s = core.db(), core.settings()
         if p == "ping":
             return self.senden(200, {"ok": True, "version": VERSION})
-        if p == "analyst":
-            from . import analyst
-            return self.senden(200, analyst.stand())
-        if p == "needles":
-            from . import schatten
-            return self.senden(200, schatten.stand())
         if p == "status":
             rows = c.execute("SELECT slot, provider, hash8, status, n_models, checked FROM key ORDER BY provider, slot").fetchall()
             hs = {a: {**v, "label": LABEL.get(a, a), "key": harness_key(a)} for a, v in s["harness"].items()}
@@ -380,7 +505,15 @@ class H(BaseHTTPRequestHandler):
                 "einstellungen": {k: v for k, v in s.items() if k not in ("app_key", "harness")}, "harness": hs, "keys_file": core.keys_file(),
                 "anbieter": [{"id": i, "label": core.TC.PROVIDERS[i][0], "art": "eingebaut"} for i in core.TC.FREE] +
                             [{"id": i, "label": v["label"], "art": "eigener", "faehigkeiten": v.get("faehigkeiten")} for i, v in core.custom().items()],
-                "meldungen": quarantaene.offene(c), "url": "http://127.0.0.1:%d" % self.server.server_address[1]})
+                "meldungen": quarantaene.offene(c), "vorstufe": vorstufe.bereit(c), "url": "http://127.0.0.1:%d" % self.server.server_address[1]})
+        if p == "gwt":
+            return self.senden(200, {"broadcasts": gwt.letzte(c, 20)})
+        if p == "vorschlaege":
+            return self.senden(200, {"vorschlaege": berater.liste(c)})
+        if p == "faehigkeiten/lauf" and meth == "POST":
+            return self.senden(200, faehigkeiten.lauf(c, limit=int(self.json_body().get("max", 0)) or None))
+        if p == "entitaeten":
+            return self.senden(200, entitaet.uebersicht(c))
         if p == "modelle":
             rows = c.execute("SELECT provider, model, COALESCE(faehigkeit,'chat'), status, gone, n_try, probed FROM modell ORDER BY provider, model").fetchall()
             kl = {}
@@ -388,34 +521,70 @@ class H(BaseHTTPRequestHandler):
                 kl.setdefault((pr, m), {})[k] = [round(ok, 1), round(n, 1)]
             return self.senden(200, [{"provider": r[0], "model": r[1], "faehigkeit": r[2], "status": r[3], "gone": r[4], "n_try": r[5], "probed": r[6], "klassen": kl.get((r[0], r[1]), {})}
                                      for r in rows])
+        if p == "angebote" and meth == "GET":                         # what the API finder holds and whether it may offer now
+            return self.senden(200, angebote.stand(c))
+        if p == "vorstufe" and meth == "GET":                         # the Vorstufe switches itself on when a key serves one of its models
+            return self.senden(200, vorstufe.bereit(c))
+        if p == "switchyard/status" and meth == "GET":
+            return self.senden(200, switchyard.status(core.db()))
+        if p == "grok/status" and meth == "GET":
+            return self.grok_api("GET", "status", {})
+        if meth == "GET" and p in ("chatgpt/status", "chatgpt/jobs", "github/status"):
+            return self.bridge_api("GET", p, {})
         if meth != "POST":
             return self.senden(404, {"error": "unbekannt"})
         d = self.json_body()
+        if p == "switchyard/config":
+            return self.senden(200, switchyard.save(d))
+        if p == "waehle":                                            # FranKenstein link: OMNI picks the model for the Vorstufe / the thinker
+            return self.senden(200, gehirn.waehle_fuer(c, d.get("klasse"), d.get("erlaubt"), explore=bool(d.get("explore")), mit_fehlern=bool(d.get("fehler"))))
+        if p == "vorstufe":                                          # pre-stage envelope: OMNI picks the strong model, rotates keys, learns
+            code, out = vorstufe.run(c, d)
+            return self.senden(code, out)
+        if p == "lerne":                                             # FranKenstein link: real outcomes flow back into OMNI's learning
+            ok, err = gehirn.lerne_extern(c, d)
+            return self.senden(200 if ok else 400, {"ok": True} if ok else {"error": err})
+        if p == "key/aufnehmen":
+            text = str(d.get("text", ""))
+            la = assistent.lang(text)
+            provider_ids = list(core.TC.PROVIDERS.keys()) + list(core.custom().keys())
+            
+            def check_fn(hint, tok):
+                return self._check_token(c, hint, tok)
+            
+            def save_fn(provider, tok):
+                return self._save_token(c, provider, tok)
+            
+            result = assistent.key_intake(text, la, check_fn, save_fn, provider_ids)
+            if result is None:
+                return self.senden(200, {"masked": text, "results": [], "reply": "", "rest": False})
+            # Trigger a run if any key was saved successfully
+            if any(r["ok"] for r in result["results"]):
+                starte_lauf()
+            return self.senden(200, result)
         if p == "chat":
             def frage(body, klasse):
                 r = beschaffe(c, waehle_kandidaten(c, {"model": "omnipool-auto"}, klasse), body, False, "assistant", klasse)
                 return (None, r[1]) if r[0] is None else (r[0]["choices"][0]["message"].get("content") or "", "%s/%s" % (r[1], r[2]))
-            return self.senden(200, assistent.chat(c, d.get("messages"), frage))
+            out = assistent.chat(c, d.get("messages"), frage)
+            try:
+                out["angebot"] = angebote.naechstes(c)                   # a new free API, at most twice a day
+            except Exception:  # noqa: BLE001
+                out["angebot"] = None
+            return self.senden(200, out)
+        if p == "angebot":
+            return self.senden(200, angebote.naechstes(c) or {})
+        if p == "angebot/antwort":
+            return self.senden(200, {"ok": angebote.antworte(c, d.get("id"), d.get("antwort"))})
         if p == "lauf":
             return self.senden(200, {"gestartet": starte_lauf(int(d.get("max", 0)) or None)})
         if p == "token/check":
             tok, prov = str(d.get("token", "")).strip(), d.get("provider", "auto")
-            if prov in core.custom():
-                r = AN.check(core.custom()[prov], tok)
-                return self.senden(200, {"ok": r["ok"], "provider": prov, "hash8": core.token_hash(tok), "modelle": len(r["models"]), "status": r["status"]})
-            r = core.TC.check(prov, tok)
-            if r.get("provider") == "auto" or (prov == "auto" and not r.get("provider")):
-                return self.senden(200, {"ok": False, "unbekannt": True, "hash8": r.get("hash8"), "fehler": r.get("error")})
-            return self.senden(200, {"ok": r["ok"], "provider": r["provider"], "hash8": r["hash8"], "modelle": len(r.get("models") or []), "status": r.get("status"), "fehler": r.get("error"),
-                                     "hinweis": r.get("extra")})
+            r = self._check_token(c, prov, tok)
+            return self.senden(200, {k: v for k, v in r.items() if k != "hinweis"})
         if p == "token/save":
             tok, prov = str(d.get("token", "")).strip(), d.get("provider")
-            if prov in core.custom():
-                slot = AN.key_save(prov, tok)
-                res = {"slot": slot, "hash8": core.token_hash(tok), "duplicate": False}
-            else:
-                core.keys_file()
-                res = core.TC.save(prov, tok)
+            res = self._save_token(c, prov, tok)
             starte_lauf()
             return self.senden(200, res)
         if p == "token/remove":
@@ -424,8 +593,12 @@ class H(BaseHTTPRequestHandler):
             c.commit()
             return self.senden(200, {"entfernt": ok})
         if p in ("anbieter/entdecke", "anbieter/speichern"):
-            base = str(d.get("base") or (d.get("profile") or {}).get("base", ""))
-            gesperrt, v = tor(base)
+            bases = [str(b) for b in (d.get("base"), (d.get("profile") or {}).get("base")) if b]       # both must pass: the key goes to the profile's base, not to the field that was checked
+            gesperrt, v = False, {}
+            for base in bases or [""]:
+                g, vv = tor(base)
+                if g and not gesperrt:
+                    gesperrt, v = True, vv
             if gesperrt and not (v["urteil"] == "vorsicht" and d.get("bestaetigt") is True):
                 return self.senden(200, {"gesperrt": True, "sicherheit": v, "frage": "The key is not sent. With 'caution' you can explicitly consent using confirmed=true." if v["urteil"] == "vorsicht" else 'Blocked: this provider is not secure enough for a key.'})
         if p == "anbieter/entdecke":
@@ -435,7 +608,7 @@ class H(BaseHTTPRequestHandler):
             return self.senden(200, AN.entdecke(str(d.get("base", "")), str(d.get("token", "")).strip(), d.get("label") or None, analyst))
         if p == "anbieter/speichern":
             pr = d["profile"]
-            if not re.match(r"^[a-z0-9]{1,20}$", pr.get("id", "")) or pr["id"] in core.TC.PROVIDERS:
+            if not isinstance(pr, dict) or not isinstance(pr.get("id"), str) or not re.match(r"^[a-z0-9]{1,20}$", pr["id"]) or pr["id"] in core.TC.PROVIDERS:
                 raise ValueError('Invalid or already assigned identifier')
             AN.speichere(pr)
             slot = AN.key_save(pr["id"], str(d.get("token", "")).strip())
@@ -443,6 +616,10 @@ class H(BaseHTTPRequestHandler):
             c.commit()
             starte_lauf()
             return self.senden(200, {"slot": slot})
+        if p.startswith("chatgpt/") or p.startswith("github/"):        # ChatGPT bridges package + read-only GitHub connector
+            return self.bridge_api(meth, p, d)
+        if p.startswith("grok/"):                                      # Grok2API sidecar (grok.py): status, start/stop, provision, accounts
+            return self.grok_api(meth, p[5:], d)
         if p == "meldungen":
             return self.senden(200, quarantaene.offene(c))
         if p == "meldungen/gelesen":
@@ -462,6 +639,12 @@ class H(BaseHTTPRequestHandler):
             return self.senden(200, radar.suche(c, str(d.get("q", ""))[:200], 12, True))
         if p == "radar/usecase":
             return self.senden(200, radar.usecase(c, str(d.get("text", ""))[:1200]))
+        if p == "web/status":                                          # web.py: Obscura-backed web read/search (fetched text = DATA)
+            return self.senden(200, web.status())
+        if p == "web/lesen":
+            return self.senden(200, web.lesen(str(d.get("url", ""))[:1000], str(d.get("format", "markdown")), int(d.get("n", 20000))))
+        if p == "web/suche":
+            return self.senden(200, web.suche(str(d.get("q", ""))[:200], int(d.get("n", 8)), int(d.get("tiefe", 0))))
         if p == "radar/pruefe":
             return self.senden(200, radar.urteile(c, [str(d.get("url", ""))[:500]], 12))
         if p == "radar/aktualisiere":
@@ -475,11 +658,13 @@ class H(BaseHTTPRequestHandler):
                     fn(core.db()) if was != "feeds" else fn(core.db(), nur_faellige=False)
                 except Exception as e:  # noqa: BLE001
                     core.ereignis(core.db(), "radar_fehler", "%s: %s" % (was, type(e).__name__))
+                finally:
+                    core.close_thread_dbs()
             threading.Thread(target=go, daemon=True).start()
             return self.senden(200, {"gestartet": was})
         if p == "settings":
             n = {**s}
-            for k, lo, hi in (("lauf_min", 5, 1440), ("max_modelle", 1, 40), ("port", 1024, 65535)):
+            for k, lo, hi in (("lauf_min", 5, 1440), ("max_modelle", 1, 40), ("port", 1024, 65535), ("angebote_pro_tag", 0, 2)):
                 if k in d:
                     n[k] = max(lo, min(hi, int(d[k])))
             if "melden" in d:
@@ -543,11 +728,18 @@ class H(BaseHTTPRequestHandler):
                 return self.senden(409, {"error": "approval already consumed"})
         c = core.db()
         if path == "/v1/models":
-            ids = ["omnipool-auto"] + ["omnipool-" + x for x in core.KLASSEN]
+            ids = ["omnipool-auto"] + ["omnipool-" + x for x in core.KLASSEN] + sorted(switchyard.NAMES)
             ids += ["%s/%s" % r for r in c.execute("SELECT provider, model FROM modell WHERE status='ok' AND COALESCE(faehigkeit,'chat')='chat' ORDER BY provider, model LIMIT 300")]
+            if CB.codex.enabled():
+                ids.append("chatgpt/codex")
             return self.senden(200, {"object": "list", "data": [{"id": i, "object": "model", "owned_by": "omnipool"} for i in ids]})
         if path.startswith("/x/"):
             return self.durchreichen(meth, path, app)
+        kind = {"/v1/embeddings": "embedding", "/v1/audio/transcriptions": "audio", "/v1/audio/speech": "tts"}.get(path)
+        if kind and meth == "POST":
+            ct = self.headers.get("Content-Type", "application/json")
+            st, raw, route = faehigkeiten.weiter(c, kind, path[3:], self.body(), ct)
+            return self.senden(st, raw, "application/json" if kind != "tts" or st != 200 else "application/octet-stream", {"x-omnipool-route": route} if route else None)
         b = self.json_body()
         if path == "/v1/messages/count_tokens":
             return self.senden(200, {"input_tokens": len(json.dumps(b)) // 4})
@@ -555,9 +747,19 @@ class H(BaseHTTPRequestHandler):
         if path not in ("/v1/chat/completions", "/v1/messages"):
             return self.senden(404, {"error": "unbekannt"})
         ob = a2o(b) if anth else b
+        if str(ob.get("model", "")).startswith("chatgpt/"):
+            return self.chatgpt_model(ob, b, anth, bool(b.get("stream")))
         stream = bool(b.get("stream"))
         klasse, _why = gehirn.klassifiziere(ob, hs.get("klasse", "auto"))
-        cands = waehle_kandidaten(c, ob, klasse)
+        sy = None
+        if switchyard.ist_modell(ob.get("model")):
+            def judge(prompt, js_cands):
+                r = beschaffe(c, js_cands, {"messages": [{"role": "user", "content": prompt}], "max_tokens": 12, "temperature": 0}, False, "switchyard", "reason")
+                return (r[0]["choices"][0]["message"].get("content") or "") if r[0] else ""
+            sy = switchyard.plane(c, ob, app, klasse, self.headers.get("X-Switchyard-Session") or self.headers.get("X-Session-Id") or "", judge)
+            cands = sy["cands"]
+        else:
+            cands = waehle_kandidaten(c, ob, klasse)
         if not cands:
             return self.senden(503, {"error": {"type": "overloaded_error", "message": 'Catalog empty: initial run still in progress or no key (see API-OMNI-BRAIN)'}})
         r = beschaffe(c, cands, {k: v for k, v in ob.items() if k != "stream"} if anth else ob, stream and not anth, app, klasse)
@@ -565,6 +767,10 @@ class H(BaseHTTPRequestHandler):
             return self.senden(502, {"error": {"type": "api_error", "message": 'All candidates failed: ' + "; ".join(r[1][:6])}})
         res, p, m, t0 = r
         route = {"X-Omnipool-Route": "%s/%s" % (p, m), "X-Omnipool-Klasse": klasse}
+        if sy:
+            sy["info"]["route"] = "%s/%s" % (p, m)
+            switchyard.fertig(sy["info"])
+            route.update(switchyard.headers(sy["info"]))
         if stream and not anth:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -590,13 +796,105 @@ class H(BaseHTTPRequestHandler):
             return self.senden(200, sse(msg), "text/event-stream", route) if stream else self.senden(200, msg, extra=route)
         self.senden(200, res, extra=route)
 
+    def bridge_api(self, meth, p, d):
+        """/api/chatgpt/* and /api/github/*: thin JSON wrappers; errors become short texts, never a token, a traceback or an upstream body"""
+        try:
+            if p == "chatgpt/status":
+                return self.senden(200, CB.status())
+            if meth != "POST" and p not in ("chatgpt/jobs", "github/status"):
+                return self.senden(405, {"error": "POST required"})
+            if p in ("chatgpt/on", "chatgpt/off"):
+                return self.senden(200, CB.codex.enable(p.endswith("on")))
+            if p in ("chatgpt/box/start", "chatgpt/box/stop"):
+                return self.senden(200, CB.box.start() if p.endswith("start") else CB.box.stop())
+            if p == "chatgpt/ask":
+                if not CB.codex.enabled():
+                    raise CB.BridgeError(3, "ChatGPT bridge is off")
+                return self.senden(200, CB.codex.ask([{"role": "user", "content": str(d.get("task", ""))}], effort=d.get("effort")))
+            if p == "chatgpt/task":
+                return self.senden(200, {"id": CB.codex.submit(str(d.get("mode", "")), str(d.get("prompt", "")))})
+            if p == "chatgpt/result":
+                return self.senden(200, CB.codex.result(str(d.get("id", ""))))
+            if p == "chatgpt/jobs":
+                return self.senden(200, CB.codex.jobs())
+            if p == "github/status":
+                return self.senden(200, GH.status())
+            if p in ("github/on", "github/off"):
+                return self.senden(200, GH.enable(p.endswith("on")))
+            if p == "github/token":
+                return self.senden(200, GH.set_token(str(d.get("token", "")).strip()))
+            if p == "github/token/remove":
+                return self.senden(200, {"entfernt": GH.remove_token(str(d.get("slot", "")), str(d.get("hash8", "")))})
+            if p == "github/call":
+                return self.senden(200, GH.call(str(d.get("op", "")), d.get("args") or {}))
+            return self.senden(404, {"error": "unbekannt"})
+        except CB.BridgeError as e:
+            return self.senden(503 if e.code in (3, 4) else 400, {"error": e.message, "code": e.code})
+        except GH.GithubError as e:
+            return self.senden(e.code if e.code in (400, 403, 404, 502) else 400, {"error": e.message})
+        except ValueError as e:
+            return self.senden(400, {"error": str(e)[:200]})
+
+    def chatgpt_model(self, ob, b, anth, stream):
+        """models named chatgpt/<x>: answered by the Codex bridge (text only: tools in the request are ignored)"""
+        name = str(ob.get("model", ""))
+        try:
+            res = CB.codex.ask(ob.get("messages") or [], model=None if name == "chatgpt/codex" else name.split("/", 1)[1])
+        except CB.BridgeError as e:
+            return self.senden(503 if e.code in (3, 4) else 502, {"error": {"type": "api_error", "message": "ChatGPT bridge: " + e.message}})
+        route = {"X-Omnipool-Route": "chatgpt/codex", "X-Omnipool-Klasse": "chatgpt"}
+        if anth:
+            msg = o2a(res, name)
+            return self.senden(200, sse(msg), "text/event-stream", route) if stream else self.senden(200, msg, extra=route)
+        if stream:
+            ch = {"id": res["id"], "object": "chat.completion.chunk", "model": res["model"]}
+            txt = res["choices"][0]["message"]["content"]
+            body = "".join("data: %s\n\n" % json.dumps(x) for x in (
+                {**ch, "choices": [{"index": 0, "delta": {"role": "assistant", "content": txt}, "finish_reason": None}]},
+                {**ch, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})) + "data: [DONE]\n\n"
+            return self.senden(200, body.encode(), "text/event-stream", route)
+        return self.senden(200, res, extra=route)
+
+    def grok_api(self, meth, sub, d):
+        """/api/grok/<sub>: thin JSON wrapper around grok.py; errors become 400 with a short text, never a traceback or a credential"""
+        try:
+            if sub == "status":
+                return self.senden(200, grok.status())
+            if meth != "POST":
+                return self.senden(405, {"error": "POST required"})
+            if sub == "install":
+                return self.senden(200, grok.install(str(d.get("pfad", ""))))
+            if sub == "start":
+                r = grok.start()
+                if d.get("autostart") is not None:
+                    grok.autostart(bool(d["autostart"]))
+                return self.senden(200, {**r, **grok.provision(), "autostart": grok.autostart()})
+            if sub == "stop":
+                grok.autostart(False)
+                return self.senden(200, grok.stop())
+            if sub == "provision":
+                r = grok.provision()
+                starte_lauf()
+                return self.senden(200, r)
+            if sub == "geraet/start":
+                return self.senden(200, grok.geraet_start())
+            if sub == "geraet/poll":
+                return self.senden(200, grok.geraet_poll(str(d.get("sessionId", ""))))
+            if sub == "import":
+                r = grok.sso_import(str(d.get("text", "")), str(d.get("art", "web")))
+                starte_lauf()
+                return self.senden(200, r)
+            return self.senden(404, {"error": "unbekannt"})
+        except grok.GrokError as e:
+            return self.senden(400, {"error": str(e)})
+
     def durchreichen(self, meth, path, app):
         """/x/<provider>/<rest>: the request goes to the provider's own API with one of its keys; the answer is relayed unchanged"""
         parts = path.split("/", 3) + ["", ""]
         prov, rest = parts[2], parts[3]
         if prov not in core.custom() and prov not in core.TC.FREE:
             return self.senden(404, {"error": 'Unknown provider'})
-        if ".." in rest or "//" in rest or not core.tokens_of(prov):
+        if ".." in rest or "//" in rest or re.search(r"%2e|%2f|%5c|\\|[\x00-\x1f]", rest, re.I) or not core.tokens_of(prov):
             return self.senden(400, {"error": 'Path or key invalid'})
         raw = self.body() if meth in ("POST", "PUT") else None
         for _ in range(2):
@@ -633,9 +931,68 @@ class H(BaseHTTPRequestHandler):
         self.senden(429, {"error": "All of the provider's keys are currently idle"})
 
 
+def fd_stand():
+    """(open fds, soft limit) of this process"""
+    try:
+        n = len(os.listdir("/proc/self/fd"))
+    except OSError:
+        n = 0
+    return n, resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 256            # was 5 (socketserver default): a burst of 10 connections already overflowed the listen backlog
+
+    def get_request(self):
+        try:
+            return super().get_request()
+        except OSError as e:
+            if e.errno in (errno.EMFILE, errno.ENFILE):              # out of fds: without a pause accept() would spin at 100 % CPU on the same pending connection
+                gc.collect()
+                time.sleep(0.2)
+            raise
+
+
+def wache(port):
+    """watchdog: keeps the fd count in check and restarts the process (systemd Restart=on-failure) when it is starving or no longer answers its own /health"""
+    fails = hoch = 0
+    while True:
+        time.sleep(15)
+        try:
+            n, lim = fd_stand()
+            if n > 0.75 * lim:
+                gc.collect()
+                core.close_thread_dbs()
+                n, lim = fd_stand()
+            hoch = hoch + 1 if n > 0.9 * lim else 0
+            try:
+                urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/health" % port), timeout=10).read()
+                fails = 0
+            except urllib.error.HTTPError:
+                fails += 1
+            except Exception:  # noqa: BLE001
+                fails += 1
+            if hoch >= 3 or fails >= 4:
+                print("omnipool watchdog: restart (fds %d/%d, health failures %d)" % (n, lim, fails), file=sys.stderr, flush=True)
+                os._exit(3)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def serve(port=None):
     port = port or core.settings()["port"]
-    srv = ThreadingHTTPServer(("127.0.0.1", port), H)
-    srv.daemon_threads = True
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 65536 if hard == resource.RLIM_INFINITY else min(65536, hard)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (ValueError, OSError):
+        pass
+    srv = Server(("127.0.0.1", port), H)
     threading.Thread(target=planer, daemon=True).start()
+    verdrahte()
+    gwt.start(_tc)                                      # global workspace of the Pool Brain, one cycle every 30 s
+    threading.Thread(target=entitaet.loop, args=(core.db,), daemon=True).start()   # smallH pulse: deterministic, no model call
+    threading.Thread(target=wache, args=(port,), daemon=True).start()
     srv.serve_forever()

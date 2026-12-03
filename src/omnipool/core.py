@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -35,6 +36,7 @@ sys.path.insert(0, os.path.join(HERE, "vendor"))
 import keypool as KP  # noqa: E402
 import token_check as TC  # noqa: E402
 from . import anbieter as AN  # noqa: E402
+from . import entitaet as ENT  # noqa: E402
 
 STATE = os.environ.get("OMNIPOOL_STATE", os.path.join(HOME, ".cache", "omnipool"))
 DB = os.path.join(DATA, "omnipool.db")
@@ -76,17 +78,28 @@ DEFAULTS = {"port": 8799, "lauf_min": 30, "max_modelle": 8, "keys_file": "", "me
                         "crush": {"an": False, "klasse": "code"}, "aider": {"an": False, "klasse": "code"}, "openai": {"an": True, "klasse": "auto"}}}
 
 
+_SET_OK = [None]          # last settings that were read from disk successfully
+
+
 def settings():
     try:
-        d = json.load(open(SETTINGS))
-    except (OSError, ValueError):
+        with open(SETTINGS) as f:
+            d = json.load(f)
+    except (FileNotFoundError, ValueError):
         d = {}
+    except OSError:
+        # not "the file is missing": e.g. EMFILE (too many open files). Never regenerate app_key / overwrite settings.json because of that:
+        # serve the last good copy (before this fix a starving process rewrote the settings with a NEW app key and killed the planner thread)
+        if _SET_OK[0] is not None:
+            return json.loads(json.dumps(_SET_OK[0]))
+        raise
     out = {**DEFAULTS, **d, "harness": {**DEFAULTS["harness"], **(d.get("harness") or {})}}
     if not out["app_key"]:
         out["app_key"] = "op-" + os.urandom(16).hex()
         if not d.get("slot_aus") and os.path.exists(SHARED_KEYS):
             out["slot_aus"] = ["GROQ_API_KEY", "GROQ2_API_KEY"]         # those two belong to the data agents of the shared pool, not to routing
         save_settings(out)
+    _SET_OK[0] = json.loads(json.dumps(out))
     return out
 
 
@@ -109,9 +122,41 @@ def aus():
     return os.environ.get("OMNIPOOL") == "aus" or os.path.exists(os.path.join(STATE, "AUS"))
 
 
+_OPEN = []                      # (connection, owning thread): sqlite3 connections are NOT freed by refcount on Python 3.14 (each leaks 2 fds until a cyclic gc),
+_OPEN_L = threading.Lock()      # so every db() connection is tracked and closed by close_thread_dbs() (end of a request) or when its thread died
+
+
+def _close_quiet(c):
+    try:
+        c.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def close_thread_dbs():
+    """close every connection that the calling thread opened with db() (call at the end of a request / loop round)"""
+    me = threading.current_thread()
+    with _OPEN_L:
+        mine = [c for c, t in _OPEN if t is me]
+        _OPEN[:] = [(c, t) for c, t in _OPEN if t is not me]
+    for c in mine:
+        _close_quiet(c)
+    return len(mine)
+
+
+def _track(c):
+    me = threading.current_thread()
+    with _OPEN_L:
+        dead = [c0 for c0, t in _OPEN if not t.is_alive()]
+        _OPEN[:] = [(c0, t) for c0, t in _OPEN if t.is_alive()] + [(c, me)]
+    for c0 in dead:                                             # a thread that ended without cleaning up
+        _close_quiet(c0)
+
+
 def db():
     os.makedirs(DATA, mode=0o700, exist_ok=True)
-    c = sqlite3.connect(DB, timeout=30)
+    c = sqlite3.connect(DB, timeout=30, check_same_thread=False)
+    _track(c)
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA busy_timeout=30000")
     c.executescript("""
@@ -291,11 +336,19 @@ def judge_de(c, tokens, text):
     return None
 
 
+def _kal_run(p, model, bare, check, tokens, frame):
+    """one calibration call: the bare probe with a frame, judged by the probe's own machine check"""
+    st, txt, _lat = chat(p, model, ENT.mit_rahmen(bare, frame), random.choice(tokens), timeout=50)
+    return st == 200 and bool(txt) and bool(check(txt))
+
+
 def sonde_modell(c, p, model, tokens, melden=True):
     """all probes for one model; -> 'ok' | 'nicht_verfuegbar' | 'limit' | 'fehler'"""
     ok_any = False
     for kl in KLASSEN:
         prompt, check = PROBES[kl]
+        fr = ENT.rahmen_fuer(c, p, model, kl) if kl in ENT.FRAMES else ""        # smallH: the entity's calibrated frame for this class, if it has one
+        bare, prompt = prompt, ENT.mit_rahmen(prompt, fr)
         st, txt, lat = 0, "", 0.0
         for tok in random.sample(tokens, min(2, len(tokens))):          # a second key only if the first is rate-limited
             st, txt, lat = chat(p, model, prompt, tok, timeout=50, extra={"tools": TOOL, "tool_choice": "auto"} if kl == "tool" else None, raw=(kl == "tool"))
@@ -318,6 +371,14 @@ def sonde_modell(c, p, model, tokens, melden=True):
         c.execute("INSERT INTO klasse(provider, model, klasse, ok_n, n, lat_sum, last_ts) VALUES(?,?,?,?,1,?,?) ON CONFLICT(provider, model, klasse) DO UPDATE SET "
                   "ok_n=ok_n+?, n=n+1, lat_sum=lat_sum+?, last_ts=?", (p, model, kl, int(ok), lat, time.time(), int(ok), lat, time.time()))
         c.commit()                                     # short write locks: the proxy and the UI write to the same store while probes run
+        if kl in ENT.FRAMES:                           # smallH calibration: frames are only tried where the bare probe keeps failing; judged by this same machine check
+            try:
+                if fr:
+                    ENT.ueberwache(c, p, model, kl, ok)
+                elif not ok and st == 200:
+                    ENT.kalibriere(c, p, model, kl, lambda f, _b=bare, _c=check: _kal_run(p, model, _b, _c, tokens, f))
+            except Exception:  # noqa: BLE001 - the entity layer must never break the probe run
+                pass
         if melden:
             melde(TASK[kl], p, model, ok, lat)
     c.execute("UPDATE modell SET status=?, probed=?, n_try=n_try+1 WHERE provider=? AND model=?", ("ok" if ok_any else "keine_klasse", time.time(), p, model))
@@ -394,11 +455,15 @@ def lauf(max_modelle=8):
     return out
 
 
-def rangfolge(c, klasse, anbieter=None, n=5):
+def rangfolge(c, klasse, anbieter=None, n=5, explore=True):
     """Thompson sample over a shrunk success rate per class minus a small latency cost; -> [(provider, model, p, tries, mean seconds)].
-    Shrinkage: every model starts with PRIOR_K pseudo-observations at the class average, so one lucky probe (n=1) no longer outranks a model with a record."""
+    Shrinkage: every model starts with PRIOR_K pseudo-observations at the class average, so one lucky probe (n=1) no longer outranks a model with a record.
+    explore=False (the /api/waehle default): no sampling, a STABLE best-first order: p (shrunk mean) desc, latency asc, model, provider.
+    Providers without a chat endpoint (the stub 't' left behind by tests, custom providers without a chat_path) are never ranked."""
     rows = c.execute("SELECT k.provider, k.model, k.ok_n, k.n, k.lat_sum FROM klasse k JOIN modell m USING(provider, model) WHERE k.klasse=? AND m.gone<3 "
                      "AND m.status NOT IN ('nicht_verfuegbar', 'keine_klasse') AND COALESCE(m.faehigkeit,'chat')='chat'", (klasse,)).fetchall()
+    real = {p for p in {r[0] for r in rows} if chat_url(p)}
+    rows = [r for r in rows if r[0] in real]
     tot_n = sum(r[3] for r in rows)
     p0 = min(0.8, max(0.2, sum(r[2] for r in rows) / tot_n)) if tot_n else 0.5
     a0, b0 = PRIOR_K * p0 * 0.85, PRIOR_K * (1 - p0 * 0.85)        # pessimistic prior: an unproven model has to earn its rank
@@ -407,8 +472,13 @@ def rangfolge(c, klasse, anbieter=None, n=5):
         if anbieter and p != anbieter:
             continue
         lat = ls / max(nn, 1)
-        sc.append((random.betavariate(ok + a0, nn - ok + b0) - 0.03 * min(lat, 60) ** 0.5, p, m, (ok + a0) / (nn + PRIOR_K), nn, lat))
-    return [(p, m, round(pr, 3), nn, round(lat, 1)) for _s, p, m, pr, nn, lat in sorted(sc, reverse=True)[:n]]
+        mean = (ok + a0) / (nn + PRIOR_K)
+        sc.append((random.betavariate(ok + a0, nn - ok + b0) - 0.03 * min(lat, 60) ** 0.5 if explore else 0.0, p, m, mean, nn, lat))
+    if explore:
+        sc.sort(reverse=True)
+    else:
+        sc.sort(key=lambda x: (-round(x[3], 3), round(x[5], 1), x[2], x[1]))
+    return [(p, m, round(pr, 3), nn, round(lat, 1)) for _s, p, m, pr, nn, lat in sc[:n]]
 
 
 def bestaetigung(c, n=4, min_n=3):
@@ -437,6 +507,7 @@ def spiegel(c, out):
     """optional mirror into the FranKenstein unified.db (organ registry + one row per run); silently skipped where the host does not exist"""
     if not os.path.exists(UNIFIED):
         return
+    u = None
     try:
         u = sqlite3.connect(UNIFIED, timeout=5)
         u.execute("CREATE TABLE IF NOT EXISTS omnipool_lauf(ts REAL, json TEXT)")
@@ -444,9 +515,11 @@ def spiegel(c, out):
         u.execute("INSERT OR IGNORE INTO organ_registry(organ_id, store_path, live, mode, registered_at, note) VALUES('omnipool', ?, 1, 'active', ?, "
                   "'API-OMNI-BRAIN: Keys testen, Modelle sondieren, Klassen waehlen (Gabriel 2026-11-23)')", (DB, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
         u.commit()
-        u.close()
     except sqlite3.Error:
         pass
+    finally:
+        if u is not None:
+            _close_quiet(u)
 
 
 def status():
