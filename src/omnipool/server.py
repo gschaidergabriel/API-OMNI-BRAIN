@@ -131,7 +131,7 @@ def _organ_sonde(b):
     """workspace handler: a new key -> probe what it can do; new ok capabilities -> the advisor gets the floor"""
     c = _tc()
     res = faehigkeiten.lauf(c, limit=20)
-    if res["ok"]:
+    if res["ok"] or b["inhalt"].get("slot") == "boot":
         gwt.melde(c, "Sonde", "sonde", res, 0.6)
 
 

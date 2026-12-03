@@ -53,7 +53,9 @@ def vorschlaege(c, ask, jetzt=None):
     c.execute("INSERT OR REPLACE INTO berater_lauf(tag, n) VALUES(?,?)", (day, n + 1))
     c.commit()
     body = {"messages": [{"role": "system", "content": identitaet.prompt("berater")},
-                         {"role": "user", "content": "Inventory:\n" + inventar(c) + "\nReturn a JSON array of at most 6 proposals with the fields fuer, faehigkeit, idee, schritt."}],
+                         {"role": "user", "content": "Inventory:\n" + inventar(c) + ("\nReturn a JSON array of at most 6 proposals with the fields fuer, faehigkeit, idee, schritt. Write in English. Be concrete: use only capabilities that appear as ok in the inventory, "
+                                                                       "name the provider and the endpoint (for example POST /v1/embeddings, POST /v1/audio/transcriptions, POST /v1/chat/completions), "
+                                                                       "and give a use that helps Machine God (memory, retrieval, voice), FranKenstein (recall, voice notes, vision) or the user (which key to add next). No generic tests.")}],
             "max_tokens": 900, "temperature": 0.3}
     text, modell = ask(body, "reason")
     out = []
