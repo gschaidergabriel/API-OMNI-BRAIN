@@ -22,6 +22,7 @@ from . import anbieter as AN
 from . import assistent, core, entitaet, gehirn, grok, integrieren, quarantaene, radar, sicher, selfservice, switchyard, vorstufe, angebote, smallh_bridge, web
 from . import chatgpt_bridges as CB
 from . import github as GH
+from . import berater, faehigkeiten, gwt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VERSION = "1.5.0"
@@ -98,6 +99,7 @@ def starte_lauf(max_modelle=None):
         STATE.update(lauf=True, fehler="")
         try:
             core.lauf(max_modelle or core.settings()["max_modelle"])
+            faehigkeiten.lauf(core.db(), limit=20)          # embedding / audio / vision / tts models the chat run never touches
         except Exception as e:  # noqa: BLE001
             STATE["fehler"] = type(e).__name__
         finally:
@@ -105,6 +107,45 @@ def starte_lauf(max_modelle=None):
         STATE.update(lauf=False, ts=time.time())
     threading.Thread(target=go, daemon=True).start()
     return True
+
+
+_TL = threading.local()
+
+
+def _tc():
+    """one connection per thread (the workspace thread must not open a new one every cycle)"""
+    if getattr(_TL, "c", None) is None:
+        _TL.c = core.db()
+    return _TL.c
+
+
+def pool_frage(c):
+    """the Pool Brain asks one of its own free models (advisor organ)"""
+    def frage(body, klasse):
+        r = beschaffe(c, waehle_kandidaten(c, {"model": "omnipool-auto"}, klasse), body, False, "advisor", klasse)
+        return (None, r[1]) if r[0] is None else (r[0]["choices"][0]["message"].get("content") or "", "%s/%s" % (r[1], r[2]))
+    return frage
+
+
+def _organ_sonde(b):
+    """workspace handler: a new key -> probe what it can do; new ok capabilities -> the advisor gets the floor"""
+    c = _tc()
+    res = faehigkeiten.lauf(c, limit=20)
+    if res["ok"]:
+        gwt.melde(c, "Sonde", "sonde", res, 0.6)
+
+
+def _organ_berater(b):
+    c = _tc()
+    if berater.vorschlaege(c, pool_frage(c)):
+        berater.export_unified(c, os.path.expanduser("~/.local/share/agentzero/unified.db"))
+        gwt.melde(c, "Berater", "idee", {"neu": True}, 0.3)
+
+
+def verdrahte():
+    gwt.abonniere("neuer_key", _organ_sonde)
+    gwt.abonniere("sonde", _organ_berater)
+    gwt.melde(core.db(), "Scanner", "neuer_key", {"slot": "boot"}, 0.5)       # one start-up pass: probe, then advise (the advisor is capped per day)
 
 
 def planer():
@@ -465,6 +506,12 @@ class H(BaseHTTPRequestHandler):
                 "anbieter": [{"id": i, "label": core.TC.PROVIDERS[i][0], "art": "eingebaut"} for i in core.TC.FREE] +
                             [{"id": i, "label": v["label"], "art": "eigener", "faehigkeiten": v.get("faehigkeiten")} for i, v in core.custom().items()],
                 "meldungen": quarantaene.offene(c), "vorstufe": vorstufe.bereit(c), "url": "http://127.0.0.1:%d" % self.server.server_address[1]})
+        if p == "gwt":
+            return self.senden(200, {"broadcasts": gwt.letzte(c, 20)})
+        if p == "vorschlaege":
+            return self.senden(200, {"vorschlaege": berater.liste(c)})
+        if p == "faehigkeiten/lauf" and meth == "POST":
+            return self.senden(200, faehigkeiten.lauf(c, limit=int(self.json_body().get("max", 0)) or None))
         if p == "entitaeten":
             return self.senden(200, entitaet.uebersicht(c))
         if p == "modelle":
@@ -688,6 +735,11 @@ class H(BaseHTTPRequestHandler):
             return self.senden(200, {"object": "list", "data": [{"id": i, "object": "model", "owned_by": "omnipool"} for i in ids]})
         if path.startswith("/x/"):
             return self.durchreichen(meth, path, app)
+        kind = {"/v1/embeddings": "embedding", "/v1/audio/transcriptions": "audio", "/v1/audio/speech": "tts"}.get(path)
+        if kind and meth == "POST":
+            ct = self.headers.get("Content-Type", "application/json")
+            st, raw, route = faehigkeiten.weiter(c, kind, path[3:], self.body(), ct)
+            return self.senden(st, raw, "application/json" if kind != "tts" or st != 200 else "application/octet-stream", {"x-omnipool-route": route} if route else None)
         b = self.json_body()
         if path == "/v1/messages/count_tokens":
             return self.senden(200, {"input_tokens": len(json.dumps(b)) // 4})
@@ -939,6 +991,8 @@ def serve(port=None):
         pass
     srv = Server(("127.0.0.1", port), H)
     threading.Thread(target=planer, daemon=True).start()
+    verdrahte()
+    gwt.start(_tc)                                      # global workspace of the Pool Brain, one cycle every 30 s
     threading.Thread(target=entitaet.loop, args=(core.db,), daemon=True).start()   # smallH pulse: deterministic, no model call
     threading.Thread(target=wache, args=(port,), daemon=True).start()
     srv.serve_forever()
